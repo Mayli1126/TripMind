@@ -94,3 +94,5 @@ backend/evaluation/reports/
 backend/scripts/
 backend/ARCHITECTURE.md
 backend/DEPLOYMENT.md
+backend/mcp-overrides.txt
+frontend/scripts/
