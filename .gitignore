@@ -91,7 +91,6 @@ Thumbs.db
 desktop.ini
 backend/evaluation/reports/
 .zcode/
-backend/evaluation/
 backend/scripts/
 backend/ARCHITECTURE.md
 backend/DEPLOYMENT.md

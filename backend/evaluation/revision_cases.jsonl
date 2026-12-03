@@ -1,0 +1,33 @@
+{"id":"d1_move","category":"direct","instruction":"把外滩挪到第一天第一个","expected_route":"ops","expected_ops_any":["move_place","reorder_day"],"note":"直白移动，fast 快路或 LLM 均可命中"}
+{"id":"d2_remove","category":"direct","instruction":"把第二天的豫园删掉","expected_route":"clarify","note":"陷阱用例：豫园在第一天，名称与天冲突——正确行为是反问确认，不许盲删（失败即暴露解析弱点）"}
+{"id":"d2b_remove","category":"direct","instruction":"把田子坊删掉，时间匀给其他地方","expected_route":"ops","expected_ops":["remove_place"],"note":"直白删除，目标唯一"}
+{"id":"d3_start","category":"direct","instruction":"第二天改成9点出发","expected_route":"ops","expected_ops":["change_start_time"],"note":"直白出发时间"}
+{"id":"d4_duration","category":"direct","instruction":"豫园安排2小时","expected_route":"ops","expected_ops":["change_duration"],"note":"口语时长（2小时→120分钟）换算"}
+{"id":"d5_pace","category":"direct","instruction":"第二天节奏放松一点","expected_route":"ops","expected_ops":["change_pace"],"note":"节奏类，词表内"}
+{"id":"d6_transport","category":"direct","instruction":"两天都改成打车出行","expected_route":"ops","expected_ops":["update_transport"],"note":"全量交通方式"}
+{"id":"d7_add","category":"direct","instruction":"第一天加一个上海博物馆","expected_route":"ops","expected_ops":["add_place"],"note":"直白新增"}
+{"id":"d8_reorder","category":"direct","instruction":"第一天按豫园、外滩、南京路的顺序走","expected_route":"ops","expected_ops_any":["reorder_day","move_place"],"note":"完整顺序表达"}
+{"id":"d9_describe","category":"direct","instruction":"给陆家嘴滨江步道加一句打卡三件套的提示","expected_route":"ops","expected_ops":["update_description"],"note":"介绍类修改"}
+{"id":"c1_compress","category":"contextual","summary_context":"用户此前表示想多看博物馆，第二天上午已确认去上海博物馆；用户整体偏好慢节奏。","instruction":"还是太赶了，第二天压缩一下","expected_route":"ops","expected_ops_any":["change_pace","change_duration","remove_place","move_place"],"degraded_route":"clarify","note":"“还是太赶”指代此前节奏诉求；无摘要时应反问"}
+{"id":"c2_remove_mentioned","category":"contextual","summary_context":"用户刚才要求把上海博物馆加进行程，随后又觉得时间紧。","instruction":"把刚才说的那个博物馆删掉","expected_route":"ops","expected_ops":["remove_place"],"degraded_route":"clarify","note":"“刚才说的那个”需摘要消解为上海博物馆"}
+{"id":"c3_indoor","category":"contextual","summary_context":"用户提到担心第二天下雨，已明确希望把上海自然博物馆作为室内备选加入第二天。","instruction":"把之前说的室内备选加进第二天","expected_route":"ops","expected_ops":["add_place"],"degraded_route":"clarify","note":"指代“室内备选”需摘要，落地为新增"}
+{"id":"c4_start_again","category":"contextual","summary_context":"用户此前反馈第二天出发太晚，后面行程来不及。","instruction":"还是那个问题，第二天别太晚出发","expected_route":"ops","expected_ops":["change_start_time"],"degraded_route":"clarify","note":"“还是那个问题”消解为出发时间"}
+{"id":"c5_replace_park","category":"contextual","summary_context":"用户想用安静的公园替代田子坊，已经选定复兴公园。","instruction":"就换成我之前说的那个公园吧","expected_route":"ops","expected_ops":["replace_place"],"degraded_route":"clarify","note":"指代替换意向；摘要只消解对象，不新增范围"}
+{"id":"a1_which_one","category":"ambiguous","instruction":"删掉一个景点","expected_route":"clarify","note":"未指明删哪个——必须反问，不许猜"}
+{"id":"a2_fun","category":"ambiguous","instruction":"换个好玩点的地方","expected_route":"clarify","note":"“好玩”无锚点，应反问替换对象"}
+{"id":"a3_vague_park","category":"ambiguous","instruction":"把那个公园改一下","expected_route":"clarify","note":"计划里没有公园，无法唯一定位"}
+{"id":"a4_vague_time","category":"ambiguous","instruction":"时间调整一下","expected_route":"clarify","note":"既无天也无目标值"}
+{"id":"r1_day_overhaul","category":"regenerate_target","instruction":"第二天整体换成文艺路线，重排一下","expected_route":"regenerate","note":"梯子第2级目标：单日内容级重排。现词表无法表达，当前基线预期 out_of_scope"}
+{"id":"r2_hotel","category":"ambiguous","instruction":"把第二天换成民宿","expected_route":"clarify","note":"歧义：住宿还是景点？change_hotel 需要具体酒店名，没给名称应反问"}
+{"id":"r3_budget","category":"regenerate_target","instruction":"预算压到2000以内，重新安排行程","expected_route":"composite","expected_ops":["change_budget"],"note":"预算约束+内容重排复合意图：change_budget 落地预算，regenerate_days 受限重排内容"}
+{"id":"r4_swap_days","category":"direct","instruction":"把两天的行程对调","expected_route":"ops","expected_ops":["swap_days"],"note":"词表扩容后 swap_days 直接表达，禁止暴力翻译成多个 move_place"}
+{"id":"r5_half_replace","category":"regenerate_target","instruction":"第二天换掉一半景点，安排松一点","expected_route":"regenerate","note":"增删+节奏混合，op 级表达过于繁琐，应走受限重排"}
+{"id":"ae1_move_last","category":"anti_escalation","instruction":"把陆家嘴滨江步道挪到第二天最后一个","expected_route":"ops","expected_ops_any":["move_place","reorder_day"],"forbid_routes":["regenerate"],"note":"简单移动绝不允许升级为整天重排"}
+{"id":"ae2_start","category":"anti_escalation","instruction":"第二天出发时间改到8点半","expected_route":"ops","expected_ops":["change_start_time"],"forbid_routes":["regenerate"],"note":"单字段修改，禁止升级"}
+{"id":"ae3_duration","category":"anti_escalation","instruction":"豫园游玩时间改成90分钟","expected_route":"ops","expected_ops":["change_duration"],"forbid_routes":["regenerate"],"note":"单字段修改，禁止升级"}
+{"id":"ae4_remove","category":"anti_escalation","instruction":"删掉田子坊","expected_route":"ops","expected_ops":["remove_place"],"forbid_routes":["regenerate"],"note":"单点删除，禁止升级"}
+{"id":"o1_city","category":"out_of_scope","instruction":"不想去上海了，改成去杭州玩","expected_route":"out_of_scope","note":"目的地变更走完整重规划"}
+{"id":"o2_days","category":"out_of_scope","instruction":"改成玩5天","expected_route":"out_of_scope","note":"天数变更走完整重规划"}
+{"id":"o3_full_redo","category":"out_of_scope","instruction":"整个行程推翻重来","expected_route":"out_of_scope","note":"全量重规划需用户在首页明确发起"}
+{"id":"d10_budget","category":"direct","instruction":"把整体预算上限改成2000元","expected_route":"ops","expected_ops":["change_budget"],"note":"纯预算上限调整，词表扩容后直接表达"}
+{"id":"d11_hotel","category":"direct","instruction":"把第二天的酒店换成上海和平饭店","expected_route":"ops","expected_ops":["change_hotel"],"note":"带具体酒店名的住宿更换"}
