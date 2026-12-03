@@ -1,9 +1,5 @@
 # TripMind 智能旅行规划助手 🌍✈️
 
-Docker 本地容器化部署见 [DOCKER.md](DOCKER.md)：Nginx 前端、FastAPI 后端与 Redis Stack，包含数据持久化和容器内地图工具准备步骤。真实配置和用户数据不要提交 Git。
-
-> **衍生项目声明**：本项目衍生自 [jjyaoao/HelloAgents](https://github.com/jjyaoao/HelloAgents) 的旅行规划助手示例，并在其基础上大幅重构——原 HelloAgents 框架已替换为 LangGraph 编排 + 原生 OpenAI SDK，新增攻略智能导入、候选地点校准、interrupt 确认交互与 PlanPatch 增量修改等能力。感谢原作者的开源分享。
-
 > 多 Agent 协作 + 攻略智能导入 + 对话式增量修改的旅行规划系统。
 > 粘贴一篇小红书攻略或截图，AI 提取地点并到高德地图逐一核对位置；你确认"必去/不去"后，规划引擎生成带真实坐标、精细时间轴与确定性预算的逐日行程；之后还能用自然语言持续修改，只动该动的那一天。
 
@@ -99,7 +95,7 @@ flowchart TB
 ## 📁 项目结构
 
 ```
-helloagents-trip-planner/
+tripmind/
 ├── backend/
 │   ├── app/
 │   │   ├── agents/             # 多 Agent 规划器（研究/生成/修复/回退）
@@ -266,7 +262,6 @@ CC BY-NC-SA 4.0
 
 ## 🙏 致谢
 
-- [jjyaoao/HelloAgents](https://github.com/jjyaoao/HelloAgents) - 本项目衍生自其旅行规划助手示例（原框架已被替换，见顶部衍生声明）
 - [LangGraph](https://github.com/langchain-ai/langgraph) - Agent 编排框架
 - [高德地图开放平台](https://lbs.amap.com/) 与 [amap-mcp-server](https://github.com/sugarforever/amap-mcp-server)
 - [Vue 3](https://vuejs.org/) / [Ant Design Vue](https://antdv.com/) / [FastAPI](https://fastapi.tiangolo.com/)
@@ -277,6 +272,6 @@ CC BY-NC-SA 4.0
 
 ### 联网选点与逐日草案
 
-无攻略规划可使用百度智能搜索生成高性能版提供候选资料，高德核验地点，现有Planner统一编排；代码检查时间轴，有冲突最多进行一次受限修复。主规划暂不查询餐厅。填写方式、费用控制和当前边界见 [百度联网规划说明](BAIDU_SEARCH.md)。
+无攻略规划可使用百度智能搜索生成高性能版提供候选资料，高德核验地点，现有Planner统一编排；代码检查时间轴，有冲突最多进行一次受限修复。主规划暂不查询餐厅。
 
 酒店快速检索：主规划酒店分支最多一次高德文本检索、一次网络尝试（5秒网络超时），不查详情、不让模型扩写，保留最多5个同城酒店候选。编排后按景点距离回填真实酒店坐标；住宿按档次预留预算，不再为这批候选额外查询消费或调用模型估房价。超时/无结果保留住宿预算并提示酒店待确认；不代表实时房价、库存或星级已核验。
