@@ -65,6 +65,25 @@ class RepairArrangement(BaseModel):
     internal_visit_updates: list[InternalVisitUpdate] = Field(default_factory=list, max_length=24)
 
 
+def key_point_summary(attraction, candidates_by_poi: dict) -> str:
+    """修复 payload 的景点介绍：只取"重点"，不带出处引用（token 减负）。
+
+    介绍本就重点在前、依据在后：优先取候选的结构化推荐理由第一条，
+    否则按"资料依据："标记取前段；无标记保持原文。内容导向，不设字数上限。
+    """
+    candidate = candidates_by_poi.get(getattr(attraction, "poi_id", ""))
+    if candidate and candidate.recommendation_reasons:
+        reason = (candidate.recommendation_reasons[0] or "").strip()
+        if reason and not reason.startswith("资料依据："):
+            return reason
+    desc = (attraction.description or "").strip()
+    if "资料依据：" in desc:
+        head = desc.split("资料依据：", 1)[0].strip("；;，, \n")
+        if head:
+            return head
+    return desc
+
+
 def repair_planning_once(plan, request, llm, *, intercity_cost=0):
     """至多调用一次模型；保留地点与用户确认时长，只允许解释充分的AI估时纠偏。"""
     original = _snapshot_with_ids(plan)
@@ -109,13 +128,14 @@ def repair_planning_once(plan, request, llm, *, intercity_cost=0):
             editable.add(dates[index + 1])
     # “必去”约束要求保留地点，不自动等同于日期也被锁定。
     feedback = build_planning_feedback(original, request, editable_dates=sorted(editable))
+    candidates_by_poi = {c.poi_id: c for c in request.candidate_places if c.poi_id}
     payload = dict(request=dict(pace=request.pace, preferences=request.preferences,
                                 requirements=request.free_text_input),
         feedback=feedback.model_dump(mode="json"), current_days=[
         dict(date=d.date, transport_references=[dict(title=s.title, duration_minutes=s.duration_minutes,
-             mode=s.suggested_transport, note=s.notes) for s in d.schedule if s.item_type in {"transport", "hotel"}],
+             mode=s.suggested_transport) for s in d.schedule if s.item_type in {"transport", "hotel"}],
              places=[dict(id=a.stable_id, poi_id=a.poi_id, parent_poi_id=a.parent_poi_id,
-             name=a.name, description=a.description, duration_minutes=a.visit_duration,
+             name=a.name, description=key_point_summary(a, candidates_by_poi), duration_minutes=a.visit_duration,
              required=any(c.poi_id == a.poi_id and c.user_choice == "required" for c in request.candidate_places),
              duration_source=a.duration_source, visit_mode=a.visit_mode, duration_reason=a.duration_reason,
              category=a.category, suitable_time=a.suitable_time,

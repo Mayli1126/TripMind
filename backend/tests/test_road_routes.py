@@ -6,7 +6,7 @@ from app.models.schemas import Location, RouteLeg, TripPlan, ScheduleItem
 from app.services.road_route_service import RoadRouteResolver, _CACHE
 from app.services.trip_quality_service import TripQualityService
 from app.services.itinerary_schedule_service import itinerary_schedule_service
-from test_trip_quality import make_request, make_day
+from tests.test_trip_quality import make_request, make_day
 
 
 class RoadRouteTests(TestCase):
@@ -40,6 +40,21 @@ class RoadRouteTests(TestCase):
             self.assertEqual(client.call_count, 2)
             resolver.resolve(self.a, self.b, '2026-12-02', '09:25')
             self.assertEqual(client.call_count, 3)
+
+    def test_transit_empty_walking_list_does_not_crash(self):
+        """高德坑：transit segments 里空步行段是 [] 而非 {}——解析不得 AttributeError 崩掉 finalize。"""
+        data = {'status': '1', 'route': {'distance': '99999', 'transits': [{
+            'duration': '900', 'cost': '3', 'segments': [
+                {'walking': [], 'bus': []},
+                {'walking': {'distance': '300'}, 'bus': {'buslines': []}},
+            ]}]}}
+        with patch('app.services.road_route_service.httpx.Client') as client:
+            client.return_value.__enter__.return_value.get.return_value.json.return_value = data
+            leg = RoadRouteResolver('北京').resolve(self.a, self.b, '2026-12-01', '09:05')
+            self.assertFalse(leg.is_estimated)
+            self.assertEqual(leg.distance_km, 0.3)
+            self.assertEqual(leg.duration_minutes, 15)
+            self.assertEqual(leg.cost, 3)
 
     def test_missing_price_not_free_and_failures_not_cached(self):
         with patch('app.services.road_route_service.httpx.Client') as client:

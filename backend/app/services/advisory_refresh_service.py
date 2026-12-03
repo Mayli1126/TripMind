@@ -7,8 +7,11 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pydantic import BaseModel, Field
+from ..infrastructure.applog import get_logger
 from ..infrastructure.database import application_database
 from ..config import get_settings
+
+logger = get_logger(__name__)
 
 
 def initialize():
@@ -152,8 +155,8 @@ def refresh_due():
                 refresh_trip(trip)
                 count += 1
         except Exception:
-            print('一份行程刷新未完成，保留原数据。')
-    print(f'已处理近期行程：{count} 份。预约政策源未配置时仍显示待核实。')
+            logger.warning('一份行程刷新未完成，保留原数据。')
+    logger.info(f'已处理近期行程：{count} 份。预约政策源未配置时仍显示待核实。')
 
 
 if __name__ == '__main__':

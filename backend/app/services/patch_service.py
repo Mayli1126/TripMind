@@ -17,6 +17,7 @@ from ..models.candidate import CandidatePlace
 from ..models.patch import PatchOperation, PlanPatch
 from ..models.plan_issue import PlanIssue
 from ..models.schemas import Attraction, POIInfo, TripPlan
+from .place_resolver import resolve_place
 
 # 候选类别（英文枚举）到计划景点类别（中文）的显示映射
 _CATEGORY_DISPLAY = {
@@ -71,20 +72,13 @@ def _poi_to_attraction(poi: POIInfo, fallback_duration: int = 90) -> Attraction:
 
 
 def _search_poi(name: str, city: str) -> Optional[POIInfo]:
-    """高德 POI 校准：名称→真实坐标。查不到返回 None，绝不伪造坐标。"""
-    try:
-        from .amap_service import AmapService
+    """高德 POI 校准：查不到返回 None，绝不伪造坐标。
 
-        results = AmapService().search_poi(name, city)
-        if not results:
-            return None
-        # 名称完全一致优先，其次取第一个结果
-        for poi in results:
-            if poi.name == name:
-                return poi
-        return results[0]
-    except Exception:
-        return None
+    检索与"精确同名优先"规则在 place_resolver 统一实现；这里只做模型转换，
+    同时保留函数名作为测试与调用方的最小接缝。
+    """
+    hit = resolve_place(name, city)
+    return hit.to_poi_info() if hit is not None else None
 
 
 def _candidate_to_attraction(candidate: CandidatePlace) -> Attraction:
@@ -215,6 +209,40 @@ def _apply_single(
         else:
             for day in plan.days:
                 day.transportation = op.transport or ""
+        return True
+
+    if op.op == "change_hotel":
+        if op.day_index is None or op.day_index >= len(plan.days):
+            return fail("DAILY_OVERLOAD", f"住宿目标日无效（day_index={op.day_index}）")
+        day = plan.days[op.day_index]
+        old = day.hotel
+        nightly = old.estimated_cost if (old and old.estimated_cost) else 400
+        from .hotel_factory import build_hotel
+        # 只换名字：地址坐标一律不填，来源标 model_named，交给既有"住宿核实"提示链路
+        day.hotel = build_hotel(
+            accommodation=day.accommodation, nightly=nightly,
+            name=op.replacement_name or "",
+        )
+        return True
+
+    if op.op == "swap_days":
+        a, b = op.day_index, op.swap_with_day_index
+        if a is None or b is None or a >= len(plan.days) or b >= len(plan.days) or a == b:
+            return fail("DAILY_OVERLOAD", f"对调目标日无效（{a} ↔ {b}，共 {len(plan.days)} 天）")
+        day_a, day_b = plan.days[a], plan.days[b]
+        # 对调"内容"而非日期槽位：日期与 day_index 固定，其余整箱交换
+        for field in ("description", "attractions", "meals", "hotel",
+                      "transportation", "pace", "preferred_start_time"):
+            tmp = getattr(day_a, field)
+            setattr(day_a, field, getattr(day_b, field))
+            setattr(day_b, field, tmp)
+        return True
+
+    if op.op == "change_budget":
+        # 预算上限作用于请求（request.budget_limit），由 apply_patch_node 节点层处理；
+        # 这里只做契约校验占位，保证 op 能通过应用器而不报"暂不支持"。
+        if op.budget_amount is None:
+            return fail("DAILY_OVERLOAD", "change_budget 缺少 budget_amount")
         return True
 
     if op.op in {"add_place", "replace_place"}:

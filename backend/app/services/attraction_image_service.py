@@ -10,8 +10,12 @@ from typing import Any, Optional
 import aiohttp
 import requests
 
+from ..infrastructure.applog import get_logger
 from ..infrastructure.shared_cache import make_key, shared_cache
 from .cache_policy import make_entry
+
+logger = get_logger(__name__)
+
 
 def _image_cache_key(name: str, city: str):
     return make_key("attraction_image", {"name": name.strip(), "city": city.strip()})
@@ -105,7 +109,7 @@ class AttractionImageService:
         except asyncio.TimeoutError:
             # 境外源整体超时，基本可判定为网络不可达，之后不再尝试
             self._cross_border_sources_disabled = True
-            print(f"⚠️ 图片获取超时({name})，境外图源将跳过")
+            logger.warning(f"图片获取超时({name})，境外图源将跳过")
             return None
 
         # 根据优先级筛选有效结果
@@ -159,7 +163,7 @@ class AttractionImageService:
                     data = await response.json()
                     await asyncio.to_thread(provider_guard.inspect_map, permit, data)
         except Exception as exc:
-            print(f"⚠️ 高德图片来源暂不可用: {exc}")
+            logger.warning(f"高德图片来源暂不可用: {exc}")
             return None
 
         if data.get("status") != "1":
@@ -214,7 +218,7 @@ class AttractionImageService:
                         return None
                     data = await response.json()
         except Exception as exc:
-            print(f"⚠️ 维基百科图片来源暂不可用: {exc}")
+            logger.warning(f"维基百科图片来源暂不可用: {exc}")
             self._cross_border_sources_disabled = True
             return None
 
@@ -259,7 +263,7 @@ class AttractionImageService:
                         return None
                     data = await response.json()
         except Exception as exc:
-            print(f"⚠️ Wikimedia Commons图片来源暂不可用: {exc}")
+            logger.warning(f"Wikimedia Commons图片来源暂不可用: {exc}")
             self._cross_border_sources_disabled = True
             return None
 
@@ -307,7 +311,7 @@ class AttractionImageService:
                         return None
                     data = await response.json()
         except Exception as exc:
-            print(f"⚠️ Unsplash图片来源暂不可用: {exc}")
+            logger.warning(f"Unsplash图片来源暂不可用: {exc}")
             return None
 
         results = data.get("results", [])
@@ -341,7 +345,7 @@ class AttractionImageService:
             response.raise_for_status()
             return response.json()
         except (requests.RequestException, ValueError) as exc:
-            print(f"⚠️ 图片来源暂不可用: {exc}")
+            logger.warning(f"图片来源暂不可用: {exc}")
             return {}
 
     @classmethod

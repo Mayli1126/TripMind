@@ -6,14 +6,11 @@ from ..config import get_settings
 def queue_snapshot():
     settings = get_settings()
     if not settings.redis_enabled:
+        from .job_store import MemoryJobStore
         from .planning_job_service import planning_job_service
-        with planning_job_service._lock:
-            jobs = list(planning_job_service._jobs.values())
-            statuses = {}
-            for job in jobs:
-                statuses[job['status']] = statuses.get(job['status'], 0)+1
-            return dict(available=True, scope='local_process_only', statuses=statuses,
-                        pending_executor_messages=planning_job_service._pending)
+        # 债 5：内存模式的快照改走 MemoryJobStore，不再直接戳 service 内部字段。
+        return dict(available=True, scope='local_process_only',
+                    **MemoryJobStore(planning_job_service).snapshot())
     try:
         from ..infrastructure.provider_guard import provider_guard
         from .job_admission import ADMISSION_KEY
@@ -44,7 +41,9 @@ def queue_snapshot():
             pending_ack=pending.get('pending') if isinstance(pending, dict) else None,
             pending_ack_available=isinstance(pending,dict), sampled_reservations=len(ids),
             sample_truncated=bool(cursor or len(records)>100), sampled_statuses=statuses,
-            oldest_sampled_queue_wait_seconds=round(oldest, 1))
+            oldest_sampled_queue_wait_seconds=round(oldest, 1),
+            # 死信积压告警（债 2）：超过配置阈值时给显式标记，运营快照会转成 warning 文案。
+            dead_letter_alert=values[2] >= get_settings().dead_letter_alert_threshold)
     except Exception as exc:
         return dict(available=False, scope='redis', error_type=type(exc).__name__)
 
@@ -74,8 +73,17 @@ def operational_snapshot():
         search_quota = BaiduSearchService().quota_status()
     except Exception as exc:
         search_quota = {"available": False, "error_type": type(exc).__name__}
-    return dict(runtime=runtime, queues=queue_snapshot(), process_metrics=process_metrics(),
+    queues = queue_snapshot()
+    warnings = deployment_warnings(runtime)
+    # 死信积压告警（债 2）：以前 dead_letters 只是快照里的一个数字，没人盯；
+    # 超阈值时转成显式 warning，与 deployment_warnings 一起出现在管理端诊断里。
+    if queues.get("dead_letter_alert"):
+        warnings.append(
+            f"死信队列积压 {queues.get('dead_letters')} 条（超过阈值），"
+            "请用 POST /api/admin/dead-letters/{entry_id}/replay 重放或排查根因。"
+        )
+    return dict(runtime=runtime, queues=queues, process_metrics=process_metrics(),
         search_quota=search_quota,
-        warnings=deployment_warnings(runtime),
+        warnings=warnings,
         http=http_metrics.snapshot(),
         validation='A-F local acceptance passed; paid providers and production capacity not verified')

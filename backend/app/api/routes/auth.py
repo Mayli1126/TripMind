@@ -105,3 +105,32 @@ def search_quota(request: Request):
         raise HTTPException(403, '需要管理员权限')
     from ...services.baidu_search_service import BaiduSearchService
     return BaiduSearchService().quota_status()
+
+
+def _require_admin(request: Request) -> None:
+    """死信管理路由复用的显式校验（与中间件双重防护，语义同 runtime_diagnostics）。"""
+    if current_user(request)['role'] != 'admin':
+        raise HTTPException(403, '需要管理员权限')
+
+
+@admin_router.get('/dead-letters')
+def admin_dead_letters(request: Request, count: int = 50):
+    """列出死信队列（债 2：以前死信只有写入方和指标读数，管理员想救任务只能去 Redis 里翻）。"""
+    _require_admin(request)
+    if not get_settings().redis_enabled:
+        raise HTTPException(503, '死信队列仅 Redis 任务模式可用')
+    from ...infrastructure.redis_client import read_dead_letters
+    return {"items": read_dead_letters(count=max(1, min(count, 200)))}
+
+
+@admin_router.post('/dead-letters/{entry_id}/replay')
+def admin_replay_dead_letter(entry_id: str, request: Request):
+    """按死信条目手动重放：终态任务重置回 queued 重新入队；活跃任务拒绝重放。"""
+    _require_admin(request)
+    if not get_settings().redis_enabled:
+        raise HTTPException(503, '死信队列仅 Redis 任务模式可用')
+    from ...infrastructure.redis_client import replay_dead_letter
+    result = replay_dead_letter(entry_id)
+    if result["status"] == "not_found":
+        raise HTTPException(404, "死信条目不存在（可能已被重放或清理）")
+    return result

@@ -1,11 +1,10 @@
 """多智能体旅行规划系统"""
 
-import builtins
 import os
-import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock
 from typing import Any, Callable, Optional
+from ..infrastructure.applog import get_logger
 from ..infrastructure.simple_agent import SimpleAgent
 from ..infrastructure.llm_client import LLMClient
 from ..services.prompt_templates import (
@@ -24,20 +23,7 @@ from ..config import get_settings
 from ..services.plan_response_parser import PlanResponseError, plan_response_parser
 from ..services.fallback_plan_service import create_fallback_plan
 
-
-def _safe_print(*values, **kwargs):
-    """日志字符不受 Windows 控制台编码影响。"""
-    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
-    safe_values = [
-        value.encode(encoding, errors="replace").decode(encoding)
-        if isinstance(value, str)
-        else value
-        for value in values
-    ]
-    builtins.print(*safe_values, **kwargs)
-
-
-print = _safe_print
+logger = get_logger(__name__)
 
 # ============ Agent提示词（V2 精简版） ============
 # 资料型 Agent 提示词已大幅精简，静态内容剥离到模板模块；
@@ -58,7 +44,7 @@ class MultiAgentTripPlanner:
 
     def __init__(self):
         """初始化多智能体系统"""
-        print("🔄 开始初始化多智能体旅行规划系统...")
+        logger.info("开始初始化多智能体旅行规划系统...")
 
         try:
             # 初始化前校验配置，不保留后续未使用的局部副本。
@@ -68,7 +54,7 @@ class MultiAgentTripPlanner:
             self._request_lock = Lock()
 
             # 使用 MCP 连接池复用连接，减少进程启动开销。
-            print("  - 从连接池获取 MCP 工具...")
+            logger.info("  - 从连接池获取 MCP 工具...")
             pool = MCPToolPool()
             self.attraction_amap_tool = pool.get_tool()
             self.weather_amap_tool = pool.get_tool()
@@ -77,7 +63,7 @@ class MultiAgentTripPlanner:
 
 
             # 创建景点搜索Agent
-            print("  - 创建景点搜索Agent...")
+            logger.info("  - 创建景点搜索Agent...")
             self.attraction_agent = SimpleAgent(
                 name="景点搜索专家",
                 llm=create_llm(),
@@ -87,7 +73,7 @@ class MultiAgentTripPlanner:
             self.attraction_agent.add_tool(self.attraction_amap_tool)
 
             # 创建天气查询Agent
-            print("  - 创建天气查询Agent...")
+            logger.info("  - 创建天气查询Agent...")
             self.weather_agent = SimpleAgent(
                 name="天气查询专家",
                 llm=create_llm(),
@@ -97,7 +83,7 @@ class MultiAgentTripPlanner:
             self.weather_agent.add_tool(self.weather_amap_tool)
 
             # 创建酒店推荐Agent
-            print("  - 创建酒店推荐Agent...")
+            logger.info("  - 创建酒店推荐Agent...")
             self.hotel_agent = SimpleAgent(
                 name="酒店推荐专家",
                 llm=create_llm(),
@@ -107,7 +93,7 @@ class MultiAgentTripPlanner:
             self.hotel_agent.add_tool(self.hotel_amap_tool)
 
             # 创建通勤查询Agent
-            print("  - 创建通勤查询Agent...")
+            logger.info("  - 创建通勤查询Agent...")
             self.transport_agent = SimpleAgent(
                 name="通勤查询专家",
                 llm=create_llm(),
@@ -118,7 +104,7 @@ class MultiAgentTripPlanner:
             self.transport_agent.add_tool(self.transport_amap_tool)
 
             # 创建行程规划Agent(不需要工具)
-            print("  - 创建行程规划Agent...")
+            logger.info("  - 创建行程规划Agent...")
             # 规划模型按模块预留接线：LLM_PLANNER_MODEL 配置了就用（如 deepseek-v4.1-flash），
             # 未配置回退主模型。规划是纯文本生成（无工具），换模型不影响工具链路。
             planner_model = (os.getenv("LLM_PLANNER_MODEL") or "").strip()
@@ -132,21 +118,21 @@ class MultiAgentTripPlanner:
                 else self.llm
             )
             if planner_model:
-                print(f"   规划模型: {planner_model}")
+                logger.info(f"   规划模型: {planner_model}")
             self.planner_agent = SimpleAgent(
                 name="行程规划专家",
                 llm=planner_llm,
                 system_prompt=PLANNER_AGENT_PROMPT
             )
 
-            print(f"✅ 多智能体系统初始化成功")
-            print(f"   景点搜索Agent: {len(self.attraction_agent.list_tools())} 个工具")
-            print(f"   天气查询Agent: {len(self.weather_agent.list_tools())} 个工具")
-            print(f"   酒店推荐Agent: {len(self.hotel_agent.list_tools())} 个工具")
-            print(f"   通勤查询Agent: {len(self.transport_agent.list_tools())} 个工具")
+            logger.info("多智能体系统初始化成功")
+            logger.info(f"   景点搜索Agent: {len(self.attraction_agent.list_tools())} 个工具")
+            logger.info(f"   天气查询Agent: {len(self.weather_agent.list_tools())} 个工具")
+            logger.info(f"   酒店推荐Agent: {len(self.hotel_agent.list_tools())} 个工具")
+            logger.info(f"   通勤查询Agent: {len(self.transport_agent.list_tools())} 个工具")
 
         except Exception as e:
-            print(f"❌ 多智能体系统初始化失败: {str(e)}")
+            logger.error(f"多智能体系统初始化失败: {str(e)}")
             import traceback
             traceback.print_exc()
             raise
@@ -172,13 +158,13 @@ class MultiAgentTripPlanner:
         degraded_warnings: list[str] = []
         try:
             self.report_progress(progress_callback, 5, "initializing", "正在理解旅行需求与约束")
-            print(f"\n{'='*60}")
-            print(f"🚀 开始多智能体协作规划旅行...")
-            print(f"目的地: {request.city}")
-            print(f"日期: {request.start_date} 至 {request.end_date}")
-            print(f"天数: {request.travel_days}天")
-            print(f"偏好: {', '.join(request.preferences) if request.preferences else '无'}")
-            print(f"{'='*60}\n")
+            logger.debug(f"\n{'='*60}")
+            logger.debug(f"开始多智能体协作规划旅行...")
+            logger.debug(f"目的地: {request.city}")
+            logger.debug(f"日期: {request.start_date} 至 {request.end_date}")
+            logger.debug(f"天数: {request.travel_days}天")
+            logger.debug(f"偏好: {', '.join(request.preferences) if request.preferences else '无'}")
+            logger.debug(f"{'='*60}\n")
 
             # 四个资料型分支互不依赖，并行执行后再交给 Planner 汇总。
             active_stage = "并行资料检索"
@@ -192,18 +178,18 @@ class MultiAgentTripPlanner:
             degraded_warnings.extend(context["warnings"])
 
             # 步骤5: 行程规划Agent整合信息生成计划
-            print("📋 步骤5: 生成行程计划...")
+            logger.debug("步骤5: 生成行程计划...")
             self.report_progress(progress_callback, 76, "planning", "Planner 正在编排每日行程")
             planner_query = self.build_planner_query(request, attraction_response, weather_response, hotel_response, transport_response)
             active_stage = "行程生成"
             planner_response = self.run_agent_fresh(self.planner_agent, planner_query)
-            print(f"行程规划结果: {planner_response[:300]}...\n")
+            logger.debug(f"行程规划结果: {planner_response[:300]}...\n")
             self.report_progress(progress_callback, 86, "validating", "正在校验计划结构与可执行性")
 
             # 解析最终计划
             trip_plan = self.parse_response(planner_response, request)
             if self.needs_repair(trip_plan, request):
-                print("🔁 Validator发现结构性问题，执行一次受限重规划...")
+                logger.warning("Validator发现结构性问题，执行一次受限重规划...")
                 self.report_progress(progress_callback, 89, "replanning", "发现结构问题，正在自动修复")
                 repaired_plan = self.repair_plan(request, planner_response)
                 if (
@@ -230,14 +216,14 @@ class MultiAgentTripPlanner:
             else:
                 self.report_progress(progress_callback, 97, "optimizing", "预算复核与路线优化完成")
 
-            print(f"{'='*60}")
-            print(f"✅ 旅行计划生成完成!")
-            print(f"{'='*60}\n")
+            logger.debug(f"{'='*60}")
+            logger.info("旅行计划生成完成!")
+            logger.debug(f"{'='*60}\n")
 
             return trip_plan
 
         except Exception as e:
-            print(f"❌ 生成旅行计划失败: {str(e)}")
+            logger.warning(f"生成旅行计划失败: {str(e)}")
             import traceback
             traceback.print_exc()
             fallback = self.create_fallback_plan(
@@ -413,7 +399,7 @@ class MultiAgentTripPlanner:
             return str(response), None
         except Exception as exc:
             reason = cls.friendly_error(exc)
-            print(f"⚠️ {stage}局部降级: {reason}")
+            logger.warning(f"{stage}局部降级: {reason}")
             return f"{stage}暂不可用，请不要据此编造实时数据。", f"{stage}未完成：{reason}。"
 
     @staticmethod
@@ -433,6 +419,9 @@ class MultiAgentTripPlanner:
         lowered = raw.lower()
         if "timeout" in lowered or "timed out" in lowered or "超时" in raw:
             return "服务请求超时"
+        # quota 优先于 403 判定：额度耗尽通常也返回 403，但不是鉴权问题。
+        if any(token in lowered for token in ("insufficient_quota", "quota", "额度", "欠费", "余额")):
+            return "模型服务额度不足或已到期，请充值或更换模型"
         if any(token in lowered for token in ("401", "403", "unauthorized", "forbidden", "api key")):
             return "服务鉴权失败，请检查 API Key"
         if "429" in lowered or "rate limit" in lowered:
@@ -512,12 +501,12 @@ class MultiAgentTripPlanner:
             交通方式选项列表
         """
         try:
-            print(f"\n{'='*60}")
-            print(f"🚆 开始查询通勤费用...")
-            print(f"出发城市: {origin_city}")
-            print(f"目的城市: {destination_city}")
-            print(f"出发日期: {date if date else '近期'}")
-            print(f"{'='*60}\n")
+            logger.debug(f"\n{'='*60}")
+            logger.debug(f"开始查询通勤费用...")
+            logger.debug(f"出发城市: {origin_city}")
+            logger.debug(f"目的城市: {destination_city}")
+            logger.debug(f"出发日期: {date if date else '近期'}")
+            logger.debug(f"{'='*60}\n")
 
             transport_query = f"请查询从{origin_city}到{destination_city}的交通方式和费用信息。"
             if date:
@@ -526,16 +515,16 @@ class MultiAgentTripPlanner:
             # 每次请求干净会话：全局单例 agent 的历史不清会让所有用户的
             # 通勤查询互相污染，累积到上下文超限后该接口对所有人持续失败
             transport_response = self.run_agent_fresh(self.transport_agent, transport_query)
-            print(f"通勤查询结果: {transport_response[:300]}...\n")
+            logger.debug(f"通勤查询结果: {transport_response[:300]}...\n")
 
-            print(f"{'='*60}")
-            print(f"✅ 通勤费用查询完成!")
-            print(f"{'='*60}\n")
+            logger.debug(f"{'='*60}")
+            logger.info("通勤费用查询完成!")
+            logger.debug(f"{'='*60}\n")
 
             return transport_response
 
         except Exception as e:
-            print(f"❌ 查询通勤费用失败: {str(e)}")
+            logger.warning(f"查询通勤费用失败: {str(e)}")
             import traceback
             traceback.print_exc()
             return []
@@ -657,7 +646,7 @@ class MultiAgentTripPlanner:
             repaired_response = self.run_agent_fresh(self.planner_agent, repair_prompt)
             return self.parse_response(repaired_response, request)
         except Exception as exc:
-            print(f"⚠️ 自动修复失败: {exc}")
+            logger.warning(f"自动修复失败: {exc}")
             return self.create_fallback_plan(
                 request, reason=f"自动修复失败：{self.friendly_error(exc)}"
             )

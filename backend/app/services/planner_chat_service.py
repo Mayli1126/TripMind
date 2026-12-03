@@ -69,7 +69,7 @@ def _extract_response(messages: list[dict]) -> dict:
 @lru_cache(maxsize=1)
 def _client() -> LLMClient:
     model = os.getenv("LLM_CHAT_MODEL") or os.getenv("LLM_PATCH_MODEL") or os.getenv("LLM_GUIDE_MODEL")
-    return LLMClient(model=model or None, temperature=1.0, max_tokens=2200)
+    return LLMClient(model=model or None, temperature=0.2, max_tokens=2200)
 
 
 def chat_about_trip(payload: PlannerChatRequest, memory_context: str = '', summary_context: str = '') -> PlannerChatResponse:

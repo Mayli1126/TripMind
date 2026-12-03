@@ -208,7 +208,7 @@ class RevisionGraphTestCase(unittest.TestCase):
 
         with mock.patch.object(rg.MultiAgentTripPlanner, "revise_trip", side_effect=AssertionError("不能自动整份重生成")), \
              mock.patch.object(rg, "_get_patch_llm", return_value=_StubLLM("raw")), \
-             mock.patch.object(rg, "_parse_patch_response", side_effect=lambda raw: PlanPatch.model_validate_json(fake_parse(None, None, None))):
+             mock.patch.object(rg, "_parse_patch_response", side_effect=lambda raw: (PlanPatch.model_validate_json(fake_parse(None, None, None)), None)):
             result = run_revision_graph(_request(), self.plan, "雍和宫只逛半小时")
         self.assertFalse(any("[legacy]" in w for w in result.warnings))
         self.assertEqual(result.days[1].attractions[2].visit_duration, 30)

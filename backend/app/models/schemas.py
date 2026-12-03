@@ -279,6 +279,18 @@ class Hotel(BaseModel):
     price_policy: Literal['auto', 'budget_only'] = Field(default='auto', description='快速酒店只预留档次预算，禁止收尾再查消费或调用模型估价')
     amap_average_cost: Optional[float] = Field(default=None, ge=0)
     price_note: str = '住宿档次预算预留，不是该酒店或入住日期的实时报价'
+    # 酒店这条记录的可信度来源。默认占位是保守取值：宁可把真实酒店少标一次，
+    # 也不能把编造的名字当成已核实地点展示给用户。
+    source: Literal['map_verified', 'model_named', 'budget_placeholder'] = Field(
+        default='budget_placeholder', description='map_verified=地图核对过；model_named=模型提名未核实；budget_placeholder=仅预算占位'
+    )
+
+    @model_validator(mode='after')
+    def _promote_legacy_verified(self):
+        """兼容历史版本：旧数据没有 source，但带 poi_id 与坐标的必然是地图检索产物。"""
+        if self.source == 'budget_placeholder' and self.poi_id and self.location is not None:
+            self.source = 'map_verified'
+        return self
 
 
 class DailyRouteSummary(BaseModel):
@@ -390,6 +402,11 @@ class Budget(BaseModel):
     total_meals: int = Field(default=0, description="餐饮总费用")
     total_transportation: int = Field(default=0, description="交通总费用")
     total: int = Field(default=0, description="总费用")
+    # 区间只做加法，不改变 total 的既有语义：页面角标、超预算判断、导出都还能用旧字段。
+    total_low: int = Field(default=0, description="估算下限（已计入的确定费用）")
+    total_high: int = Field(default=0, description="估算上限（含按上限预留的未知门票等）")
+    uncertainty_note: str = Field(default="", description="估算区间口径")
+    budget_tight: bool = Field(default=False, description="估算下限未超、上限已超：接近上限但不确认超支")
     intercity_transportation: int = Field(default=0, description="跨城交通费用")
     local_transportation: int = Field(default=0, description="市内交通费用")
     per_person: int = Field(default=0, description="人均预估费用")
@@ -397,6 +414,28 @@ class Budget(BaseModel):
     over_budget: bool = Field(default=False, description="是否超出预算")
     calculation_note: str = Field(default="", description="预算计算口径")
     unknown_ticket_count: int = 0
+
+    @property
+    def estimate_low(self) -> int:
+        """估算下限；历史快照没有区间字段时退回单值，避免"区间为 0 所以不提示"的假阴性。"""
+        return self.total_low if self.total_high > 0 else self.total
+
+    @property
+    def estimate_high(self) -> int:
+        return self.total_high if self.total_high > 0 else self.total
+
+    def shift(self, delta: int) -> None:
+        """总费用与上下限区间一起平移 delta（原位修改）。
+
+        以前历史回放（trip_projection_service）手工写 total_low += delta，
+        与 calculate_budget 的区间口径只靠注释维系；一旦口径调整（比如门票
+        误差从 10% 改 15%），只改 calculate_budget 不会同步到回放路径。
+        现在两处统一调这个方法，保证 total/total_low/total_high 三者
+        永远描述同一份计划。
+        """
+        self.total += delta
+        self.total_low += delta
+        self.total_high += delta
 
 
 class DataSource(BaseModel):
@@ -605,6 +644,10 @@ class JobResumeRequest(BaseModel):
     """恢复等待中的规划任务：resume_value 对应 waiting_input.options[].value。"""
 
     resume_value: str = Field(..., description="用户的选择，如 downgrade / keep")
+    question_id: Optional[str] = Field(
+        default=None,
+        description="用户所回答的那张确认卡片的编号；与当前问题不一致时拒绝，避免旧卡片套到新一轮确认",
+    )
 
 
 class TripRevisionRequest(BaseModel):

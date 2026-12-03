@@ -62,12 +62,18 @@ def _execute(message_id, fields, recovered=False):
         if recovered:
             recorder.diagnostic(dict(trace_id=job_id,run_id=token,service="runtime",operation="recovery",
                 status="started",reason="pending_message_reclaimed",attempt=recovery_count))
+        # 重试负载带 recover 时也从断点续跑；断点是否存在、能不能续，
+        # 由图的执行层判断，这里只表达"优先复用已有进度"的意图。
+        resume_from_checkpoint = recovered or bool(payload.get("recover"))
+        if not recovered and resume_from_checkpoint:
+            recorder.diagnostic(dict(trace_id=job_id,run_id=token,service="runtime",operation="recovery",
+                status="started",reason="retry_from_checkpoint",attempt=attempt))
         def cancelled():
             return (redis_client.get_job_state(job_id) or {}).get("status") in {"cancelling","cancelled"}
         def heartbeat():
             return redis_client.heartbeat_job(job_id,token,message_id)
         value=isolated_executor.run(dict(job_id=job_id,run_id=token,type=job_type,payload=payload,
-            redis=True,recover=recovered),recorder.callback(),recorder.diagnostic,cancelled,heartbeat,_STOP.is_set)
+            redis=True,recover=resume_from_checkpoint),recorder.callback(),recorder.diagnostic,cancelled,heartbeat,_STOP.is_set)
         if cancelled():
             recorder.cancel()
         else:

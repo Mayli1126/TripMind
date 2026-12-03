@@ -9,8 +9,10 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from typing import Any, Callable, Optional
+from uuid import uuid4
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
@@ -31,7 +33,31 @@ from ..services.hotel_research_service import research_hotels, hotels_digest, bi
 from ..services.tourism_research_service import (
     TourismResearchError, bind_researched_request, enforce_researched_plan, research_tourism,
 )
+from ..infrastructure.applog import get_logger
 from .state import PlanningState
+
+# 局部修复专用客户端：受约束的结构化小任务（只动 editable 天、加备用候选），
+# 优先 flash 级快模型（LLM_PATCH_MODEL，比主模型快数倍）；未配置回退主模型。进程级缓存。
+_repair_llm: Any = None
+_repair_llm_lock = threading.Lock()
+
+
+def _get_repair_llm() -> Any:
+    global _repair_llm
+    with _repair_llm_lock:
+        if _repair_llm is None:
+            model = (os.getenv("LLM_PATCH_MODEL") or "").strip()
+            if model:
+                from ..infrastructure.llm_client import LLMClient
+
+                _repair_llm = LLMClient(model=model, temperature=0.2, max_tokens=4000)
+            else:
+                from ..services.llm_service import get_llm
+
+                _repair_llm = get_llm()
+        return _repair_llm
+
+logger = get_logger(__name__)
 
 ProgressCallback = Optional[Callable[..., None]]
 
@@ -133,12 +159,21 @@ def get_checkpointer():
             else:
                 from langgraph.checkpoint.redis import RedisSaver
 
-                saver = RedisSaver(settings.redis_url)
+                # 债 1：checkpoint 键默认永不过期，任务记录却 24h 就过期，
+                # 过期后连"这个断点属于哪个任务"都查不到，Redis 内存单向上涨。
+                # 这里给所有断点键配 3 天 TTL（写入时生效；取 3 天是为了覆盖
+                # job_admission_max_age_seconds 的最大配置值 86400s=1 天），
+                # 读取时自动续期，等待用户确认的 waiting_input 断点不会被误杀。
+                # 任务进终态时 guarded_job_write 还会主动 delete_thread，TTL 只是兜底。
+                saver = RedisSaver(settings.redis_url, ttl={
+                    "default_ttl": 3 * 24 * 60,  # 单位是分钟：3 天
+                    "refresh_on_read": True,
+                })
                 saver.setup()
                 _checkpointer = saver
-                print("✅ LangGraph Redis Checkpointer 已就绪（interrupt/恢复可用）")
+                logger.info("LangGraph Redis Checkpointer 已就绪（interrupt/恢复可用）")
         except Exception as exc:
-            print(f"⚠️ Checkpointer 初始化失败，interrupt 功能不可用: {exc}")
+            logger.warning(f"Checkpointer 初始化失败，interrupt 功能不可用: {exc}")
             _checkpointer = None
         # setup 完成（或确定失败）后才置标志，避免竞态期间其他线程拿到半初始化状态
         _checkpointer_initialized = True
@@ -173,6 +208,16 @@ def poi_research_node(state: PlanningState, config: RunnableConfig) -> dict:
     from ..services.baidu_search_service import BaiduSearchService
     if not request.candidate_places and BaiduSearchService().configured:
         planner.report_progress(callback, 16, "tourism_search", "正在联网搜索并生成逐日草案", "attractions", "running")
+        # 候选池缓存（请求画像维度）：命中只省"找资料"，高德物化核对照常执行
+        from ..services.plan_cache_service import cache_get, cache_put, candidates_key
+        ckey = candidates_key(request)
+        cached = cache_get("candidates", ckey)
+        if cached is not None:
+            planner.report_progress(callback, 30, "tourism_validation",
+                                    f"候选池缓存命中，复用 {len(cached['candidates'])} 个已核对地点",
+                                    "attractions", "completed")
+            return {"context": {"attractions": "地点已由联网资料和高德核对，按草案继续落地。",
+                                "tourism_candidates": cached["candidates"]}}
         try:
             candidates, skeleton_raw = research_tourism(request)
         except TourismResearchError as exc:
@@ -182,6 +227,8 @@ def poi_research_node(state: PlanningState, config: RunnableConfig) -> dict:
         except Exception:
             # 存储或适配器异常同样不能绕过选点核验；对外只显示固定原因。
             return {"context": {"tourism_error": "联网选点服务暂不可用，请稍后重试"}}
+        cache_put("candidates", ckey,
+                  {"candidates": [c.model_dump(mode="json") for c in candidates]})
         planner.report_progress(callback, 30, "tourism_validation", f"已核对 {len(candidates)} 个同城旅游地点", "attractions", "completed")
         return {"context": {"attractions": "地点已由联网资料和高德核对，按草案继续落地。",
                             "tourism_candidates": [c.model_dump(mode="json") for c in candidates],
@@ -204,13 +251,19 @@ def poi_research_node(state: PlanningState, config: RunnableConfig) -> dict:
 
 
 def weather_research_node(state: PlanningState, config: RunnableConfig) -> dict:
-    """天气研究分支：目的地天气预报查询。"""
+    """天气研究分支：目的地天气预报查询（城市维度短缓存，TTL 30 分钟）。"""
     planner = _get_planner()
     callback = _callback_from_config(config)
     request: TripRequest = state["request"]
     planner.report_progress(
         callback, 12, "parallel_research", "天气 Agent 已开始工作", "weather", "running"
     )
+    from ..services.plan_cache_service import cache_get, cache_put
+    wkey = (request.city or "").strip()
+    cached = cache_get("weather", wkey)
+    if cached is not None:
+        planner.report_progress(callback, 45, "parallel_research", "天气摘要缓存命中", "weather", "completed")
+        return {"context": {"weather": cached["weather"]}}
     try:
         value, warning = planner.run_agent_safely(
             planner.weather_agent,
@@ -220,6 +273,9 @@ def weather_research_node(state: PlanningState, config: RunnableConfig) -> dict:
     except Exception as exc:
         value = _RESEARCH_DEFAULTS["weather"]
         warning = f"天气 Agent未完成：{planner.friendly_error(exc)}。"
+    if not warning and value and value != _RESEARCH_DEFAULTS["weather"]:
+        # 降级文案不缓存，避免把"暂不可用"钉住 30 分钟
+        cache_put("weather", wkey, {"weather": value})
     planner.report_progress(
         callback, 45, "parallel_research",
         f"天气 Agent{'已降级' if warning else '已完成'}",
@@ -365,19 +421,19 @@ def generate_plan_node(state: PlanningState, config: RunnableConfig) -> dict:
     except DayPipelineError as exc:
         if researched:
             raise TourismResearchError("联网草案未通过每日编排校验，请调整需求后重试") from None
-        print(f"⚠️ 日编排管线回退单次生成：{exc}")
+        logger.warning(f"日编排管线回退单次生成：{exc}")
         planner.report_progress(callback, 78, "fallback_generation", "骨架需要调整，正在重新生成完整行程")
         trip_plan = None
 
     if trip_plan is None:
         planner_query = _planner_query_with_candidates(planner, request, context)
         planner_response = planner.run_agent_fresh(planner.planner_agent, planner_query)
-        print(f"行程规划结果: {planner_response[:300]}...")
+        logger.debug(f"行程规划结果: {planner_response[:300]}...")
         planner.report_progress(callback, 86, "validating", "正在校验计划结构与可执行性")
         trip_plan = planner.parse_response(planner_response, request)
     replan_count = 0
     if not researched and planner.needs_repair(trip_plan, request):
-        print("🔁 Validator发现结构性问题，执行一次受限重规划...")
+        logger.warning("Validator发现结构性问题，执行一次受限重规划...")
         planner.report_progress(callback, 89, "repair_generation", "发现结构问题，正在自动修复")
         repaired_plan = planner.repair_plan(request, planner_response)
         replan_count = 1
@@ -497,6 +553,9 @@ def route_confirm_node(state: PlanningState, config: RunnableConfig) -> dict:
     planner.report_progress(callback, 70, "route_confirm", "已准备多个行程方向，等待选择")
     answer = interrupt({
         "type": "route_confirm",
+        # 每次提问生成新编号：用户手里的旧卡片再点回来时，服务端能认出它已过期。
+        # RedisSaver 恢复时读不到 task.interrupts，靠任务记录里的这份编号兜住。
+        "question_id": uuid4().hex,
         "question": "生成前先选一个行程方向（都会包含你确认的攻略候选地点）：",
         "options": options,
         "progress": 70,
@@ -544,15 +603,21 @@ def budget_confirm_node(state: PlanningState, config: RunnableConfig) -> dict:
     ):
         return {}
 
-    over_amount = budget.total - request.budget_limit
+    # 只有估算下限就已超支才值得打断用户；区间内浮动的情况由收尾写成提示，
+    # 否则用户会被一个本身有误差的数字反复要求改需求。
+    over_amount = budget.estimate_low - request.budget_limit
     answer = interrupt({
         "type": "budget_confirm",
+        "question_id": uuid4().hex,
         "question": (
-            f"当前预算约 ¥{budget.total}，超出上限 ¥{request.budget_limit}（超 ¥{over_amount}）。"
+            f"当前预算估算 ¥{budget.estimate_low}~¥{budget.estimate_high}"
+            f"（点估计 ¥{budget.total}），即使按下限也已超出上限 ¥{request.budget_limit}（超 ¥{over_amount}）。"
             f"是否将住宿从「{request.accommodation}」降级一档后重新生成？"
         ),
         "over_budget_amount": over_amount,
         "budget_limit": request.budget_limit,
+        "budget_low": budget.estimate_low,
+        "budget_high": budget.estimate_high,
         "current_accommodation": request.accommodation,
         "options": [
             {"value": "downgrade", "label": "降级住宿重新生成"},
@@ -638,7 +703,7 @@ def finalize_plan_node(state: PlanningState, config: RunnableConfig) -> dict:
         if review.conflicts or any(w.type == "underfilled_day" for w in review.soft_warnings):
             planner.report_progress(callback, 94, "local_repair", "正在检查排程冲突与偏空日期的备用候选")
         trip_plan, _, repaired = repair_planning_once(
-            trip_plan, request, planner.planner_agent.llm,
+            trip_plan, request, _get_repair_llm(),
             intercity_cost=state.get("intercity_cost_per_person", 0),
         )
         if repaired:
@@ -738,6 +803,14 @@ def run_planning_graph(
     if progress_callback:
         progress_callback(3, "initializing", "正在准备地图工具与规划服务")
     planner = _get_planner()
+    # 债 10：把本次规划链路实际用到的提示词版本记进诊断事件。
+    # 以前出问题回答不了"这次结果用的哪版提示词"；现在拿 job 诊断里的
+    # prompt_version 字段到 prompt_templates.PROMPT_VERSIONS 对账即可。
+    from ..infrastructure.task_trace import emit
+    from ..services.prompt_templates import prompt_versions
+    emit('prompt', 'planning_chain', 'used', prompt_version=prompt_versions(
+        'planner_static_system', 'attraction_agent', 'weather_agent',
+        'hotel_agent', 'transport_agent', 'day_skeleton'))
     planner.report_progress(progress_callback, 5, "initializing", "正在理解旅行需求与约束")
     degraded_warnings: list[str] = []
     try:
@@ -756,17 +829,28 @@ def run_planning_graph(
             questions=[getattr(interrupt,'value',None) for task in checkpoint.tasks for interrupt in getattr(task,'interrupts',())]
             if expected_question not in questions:
                 resume_value=None  # 旧选项已处理，当前流程已经进入另一轮确认。
-        if checkpoint and checkpoint.next and not interrupted:
+        # 用户回答必须优先于"继续待执行节点"。RedisSaver 0.2.1 恢复出的
+        # task.interrupts 可能是空的（内存 saver 则正常），此时 interrupted 为 False，
+        # 若先判 pending 节点就会用 payload=None 重新执行确认节点，导致
+        # "回答了却再次暂停"的死循环。生产 resume 消息不带 recover，走不到这里；
+        # 但 resume 后失败再重试（重试负载带 recover）会命中，必须按回答优先。
+        if resume_value is not None and job_id:
+            payload: Any = Command(resume=resume_value)
+        elif checkpoint and checkpoint.next and not interrupted:
             from ..infrastructure.task_trace import emit
             emit('runtime','checkpoint','resumed',reason='pending_nodes')
             payload=None
-        elif resume_value is not None and job_id:
-            payload: Any = Command(resume=resume_value)
-        elif checkpoint and checkpoint.next:
-            payload=None  # 恢复已持久化的中断状态，不重新执行资料查询。
+        elif checkpoint and (checkpoint.next or interrupted):
+            # 有可续的断点：可能是待执行节点，也可能只剩"等人回答"的那个节点。
+            # 后者在普通失败重试时（不是用户回答）会重新进入该节点并再次暂停、重建卡片，
+            # 比从头跑一遍所有研究节点便宜得多。
+            from ..infrastructure.task_trace import emit
+            emit('runtime','checkpoint','resumed',reason='pending_nodes' if checkpoint.next else 'rebuilt_interrupt')
+            payload=None
         else:
             payload = PlanningState(
-                mode="plan",
+                # 债 4：原来的 mode="plan" 已删——它只写不读，"哪张图"由入口函数
+                # 本身决定，不需要 state 里再背一个标签字段。
                 job_id=job_id,
                 request=request,
                 warnings=[],
@@ -796,7 +880,7 @@ def run_planning_graph(
         if not request.candidate_places and BaiduSearchService().configured:
             # 收尾等其他节点异常也不能把已启用的核验模式降级成未验证参考计划。
             raise TourismResearchError("联网行程未能完成校验，请稍后重试或提供明确攻略") from None
-        print(f"❌ 生成旅行计划失败: {str(exc)}")
+        logger.error(f"生成旅行计划失败: {str(exc)}")
         import traceback
         traceback.print_exc()
         fallback = planner.create_fallback_plan(

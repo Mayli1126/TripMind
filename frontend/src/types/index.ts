@@ -75,6 +75,8 @@ export interface Hotel {
   price_source?: string
   price_note?: string
   amap_average_cost?: number | null
+  /** map_verified=地图核实过；model_named=模型提名未核实；budget_placeholder=仅预算占位 */
+  source?: 'map_verified' | 'model_named' | 'budget_placeholder'
   name: string
   address: string
   location?: Location
@@ -135,6 +137,12 @@ export interface Budget {
   total_meals: number
   total_transportation: number
   total: number
+  /** 估算区间：代表误差范围，不是报价范围 */
+  total_low?: number
+  total_high?: number
+  uncertainty_note?: string
+  /** 下限未超、上限已超 */
+  budget_tight?: boolean
   intercity_transportation: number
   local_transportation: number
   per_person: number
@@ -271,10 +279,14 @@ export interface WaitingInputOption {
 
 export interface WaitingInputPayload {
   type: string
+  /** 当前这张卡片的编号；回答时原样带回，服务端用它拒绝过期卡片 */
+  question_id?: string
   question: string
   options: WaitingInputOption[]
   over_budget_amount?: number
   budget_limit?: number
+  budget_low?: number
+  budget_high?: number
   current_accommodation?: string
 }
 

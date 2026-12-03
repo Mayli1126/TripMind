@@ -20,6 +20,9 @@ from ...services.amap_service import get_amap_service
 from ...services.runtime_service import require_planning_runtime
 from ...services import planning_application_service
 from ...services.planning_job_service import planning_job_service
+from ...infrastructure.applog import get_logger
+
+logger = get_logger(__name__)
 
 router = APIRouter(prefix="/trip", tags=["旅行规划"])
 
@@ -108,7 +111,7 @@ async def resume_planning_job(job_id: str, body: JobResumeRequest):
 
     if body.resume_value not in {str(item.get('value')) for item in (current.waiting_input or {}).get('options',[])}:
         raise HTTPException(422,'请选择当前确认卡片中的有效选项')
-    redis_client.resume_job(job_id,body.resume_value)
+    redis_client.resume_job(job_id,body.resume_value,body.question_id)
     return planning_job_service.get(job_id)
 
 
@@ -126,6 +129,12 @@ async def stream_planning_events(job_id: str, request: Request):
             sequence = max(0, int(last_event_id) + 1) if last_event_id else 0
         except ValueError:
             sequence = 0
+        # 自适应轮询间隔（债 3）：以前固定 0.5s，每个连接每秒对 Redis 空转两次
+        # （get 任务 + 读事件）。现在有新事件/状态变化时保持 0.5s 低延迟，
+        # 连续空闲则逐级退避到 2s——空闲轮询只为了尽快发现"任务已进入终态"，
+        # 慢一点没有体验损失，几百个连接时 Redis 压力差距是常数级的。
+        idle_polls = 0
+        poll_interval = 0.5
         yield "retry: 1000\n\n"
         while True:
             if await request.is_disconnected():
@@ -147,7 +156,14 @@ async def stream_planning_events(job_id: str, request: Request):
                 last_snapshot_at = tick
             if current.status in {"completed", "failed", "cancelled"} and not events:
                 break
-            await asyncio.sleep(0.5)
+            if events or current.status in {"completed", "failed", "cancelled"}:
+                idle_polls = 0
+                poll_interval = 0.5
+            else:
+                idle_polls += 1
+                # 0.5s → 1s → 2s 封顶：终态判断延迟最多 2 秒，可接受。
+                poll_interval = min(2.0, 0.5 * (2 ** min(idle_polls, 2)))
+            await asyncio.sleep(poll_interval)
 
     return StreamingResponse(
         event_generator(),
@@ -237,12 +253,12 @@ async def query_transportation(request: TransportationRequest):
         通勤费用响应
     """
     try:
-        print(f"\n{'='*60}")
-        print(f"📥 收到通勤费用查询请求:")
-        print(f"   出发城市: {request.origin_city}")
-        print(f"   目的城市: {request.destination_city}")
-        print(f"   出发日期: {request.date}")
-        print(f"{'='*60}\n")
+        logger.debug(f"\n{'='*60}")
+        logger.debug(f"收到通勤费用查询请求:")
+        logger.debug(f"   出发城市: {request.origin_city}")
+        logger.debug(f"   目的城市: {request.destination_city}")
+        logger.debug(f"   出发日期: {request.date}")
+        logger.debug(f"{'='*60}\n")
 
         amap_service = get_amap_service()
         options = await run_in_threadpool(
@@ -252,7 +268,7 @@ async def query_transportation(request: TransportationRequest):
             request.date,
         )
 
-        print(f"✅ 通勤费用查询成功, 返回{len(options)}种交通方式\n")
+        logger.info(f"通勤费用查询成功, 返回{len(options)}种交通方式\n")
 
         return TransportationResponse(
             success=True,
@@ -261,9 +277,7 @@ async def query_transportation(request: TransportationRequest):
         )
 
     except Exception as e:
-        print(f"❌ 查询通勤费用失败: {str(e)}")
-        import traceback
-        traceback.print_exc()
+        logger.error(f"查询通勤费用失败: {str(e)}", exc_info=True)
         raise HTTPException(
             status_code=500,
             detail=f"查询通勤费用失败: {str(e)}"

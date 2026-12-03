@@ -51,7 +51,9 @@ def emit(service, operation, status, **fields):
         job_id,run_id,sink=request_id.get(),'',log
     else:
         return
-    allowed = {'call_id','duration_ms','error_type','http_status','model','reason','hit','attempt','input_tokens','output_tokens'}
+    # prompt_version（债 10）：诊断事件里记录"这次结果用的哪版提示词"，
+    # 版本号统一登记在 services/prompt_templates.py 的 PROMPT_VERSIONS。
+    allowed = {'call_id','duration_ms','error_type','http_status','model','reason','hit','attempt','input_tokens','output_tokens','prompt_version'}
     event = dict(trace_id=job_id, run_id=run_id, service=service, operation=operation,
                  status=status, stage=_stage.get(), agent=_agent.get(),
                  timestamp=datetime.now(timezone.utc).isoformat(),

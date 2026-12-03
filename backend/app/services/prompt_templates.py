@@ -2,6 +2,41 @@
 
 from __future__ import annotations
 
+import json
+
+# ---------------------------------------------------------------------------
+# 提示词版本登记（债 10）。
+# 以前出问题回答不了"这次结果用的哪版提示词"，A/B 与回归都无从做起。
+# 规则：任何提示词正文一旦修改，必须同步把这里对应项的版本号 +1；
+# 运行时通过 task_trace 的 prompt_version 字段随诊断事件落盘，
+# 排查时拿事件里的版本号来这里对账即可。
+# 各模块自己的提示词（skeleton/revision_parse/guide_extract 等）也在此登记，
+# 常量就近定义在提示词旁边，避免倒灌依赖。
+# ---------------------------------------------------------------------------
+PROMPT_VERSIONS = {
+    # 本文件内的提示词
+    "planner_static_system": "v2",      # PlannerPromptTemplate.STATIC_SYSTEM_PROMPT
+    "attraction_agent": "v2",           # ATTRACTION_AGENT_PROMPT_V2
+    "weather_agent": "v2",              # WEATHER_AGENT_PROMPT_V2
+    "hotel_agent": "v2",                # HOTEL_AGENT_PROMPT_V2
+    "transport_agent": "v2",            # TRANSPORT_AGENT_PROMPT_V2
+    # 其他模块的提示词（版本常量定义在各自文件里，此处登记对账）
+    "day_skeleton": "v1",               # day_pipeline_service._SKELETON_PROMPT
+    "day_regenerate": "v1",             # day_pipeline_service._DAY_REGENERATE_PROMPT（regenerate_days 逃生舱）
+    "revision_parse": "v5",             # revision_graph._PARSE_PROMPT + 会话背景附加段 + 全量推翻安全规则 + 扩词表 + regenerate 分支 + 复合意图分支
+    "guide_extract": "v1",              # guide_extract_service._EXTRACT_PROMPT
+    "guide_extract_vision": "v1",       # guide_extract_service._VISION_EXTRACT_PROMPT
+}
+
+
+def prompt_versions(*names: str) -> str:
+    """取子集版本号并序列化成 JSON 字符串，供诊断事件 prompt_version 字段使用。
+
+    只挑当次链路实际用到的提示词，避免把整张登记表灌进每条事件。
+    """
+    return json.dumps({name: PROMPT_VERSIONS[name] for name in names if name in PROMPT_VERSIONS},
+                      ensure_ascii=False, separators=(",", ":"))
+
 
 
 class PlannerPromptTemplate:

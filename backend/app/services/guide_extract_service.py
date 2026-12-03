@@ -16,6 +16,11 @@ from ..infrastructure.llm_client import LLMClient
 from ..models.candidate import CandidatePlace
 from ..models.guide import ExtractedPlace, GuideDocument, GuideFact
 from .candidate_pool_service import make_candidate_id
+from .place_resolver import resolve_place
+# 债 10：提示词版本中央登记表。修改本文件两个提示词正文时必须同步把
+# prompt_templates.PROMPT_VERSIONS 里的对应项 +1，否则诊断事件里的
+# prompt_version 无法对账。
+from .prompt_templates import PROMPT_VERSIONS
 
 # CandidateCategory 白名单：LLM 输出不在表内时回退 attraction
 _VALID_CATEGORIES = {
@@ -26,6 +31,10 @@ _VALID_CATEGORIES = {
 # 类别中文提示：帮助 LLM 稳定输出约定枚举
 _CATEGORY_HINTS = """attraction(景观/观光) museum(博物馆/展馆) street(商业街/打卡街) natural(自然风光)
 food(餐饮) night(夜市/夜景) leisure(休闲/乐园) transport_hub(车站/机场接驳) hotel(酒店)"""
+
+# 本文件两个提示词的当前版本（来源：prompt_templates.PROMPT_VERSIONS）
+_EXTRACT_PROMPT_VERSION = PROMPT_VERSIONS["guide_extract"]
+_VISION_EXTRACT_PROMPT_VERSION = PROMPT_VERSIONS["guide_extract_vision"]
 
 _EXTRACT_PROMPT = """你是旅游攻略解析器。从下面的攻略正文中提取"具体可去的地点"及攻略给出的理由。
 
@@ -193,6 +202,10 @@ def extract_places_from_image(
     """
     client = _get_vision_llm()
     prompt = _VISION_EXTRACT_PROMPT.format(city_hint=city_hint or "（未提供）", categories=_CATEGORY_HINTS)
+    # 债 10：同上，截图解析链路的提示词版本对账记录。
+    from ..infrastructure.task_trace import emit
+    from .prompt_templates import prompt_versions
+    emit('prompt', 'guide_extract_vision', 'used', prompt_version=prompt_versions('guide_extract_vision'))
     raw = client.invoke([
         {"role": "system", "content": "你是严谨的攻略截图结构化助手，只输出 JSON。"},
         {"role": "user", "content": [
@@ -222,6 +235,11 @@ def extract_places(
         categories=_CATEGORY_HINTS,
         content=document.content,
     )
+    # 债 10：记录本次解析用的提示词版本（攻略链路多为同步请求，没有任务
+    # 诊断上下文时会静默跳过，有上下文时随事件落盘）。
+    from ..infrastructure.task_trace import emit
+    from .prompt_templates import prompt_versions
+    emit('prompt', 'guide_extract', 'used', prompt_version=prompt_versions('guide_extract'))
     raw = client.invoke([
         {"role": "system", "content": "你是严谨的旅游攻略结构化助手，只输出 JSON。"},
         {"role": "user", "content": prompt},
@@ -239,20 +257,13 @@ def extract_places(
 # ---------------------------------------------------------------------------
 
 def _search_poi(name: str, city: str):
-    """高德 POI 检索：名称 -> 真实 POI。查不到返回 None，绝不伪造坐标。"""
-    try:
-        from .amap_service import AmapService
+    """高德 POI 检索：查不到返回 None，绝不伪造坐标。
 
-        results = AmapService().search_poi(name, city)
-        if not results:
-            return None
-        # 名称完全一致优先，其次取第一个结果
-        for poi in results:
-            if poi.name == name:
-                return poi
-        return results[0]
-    except Exception:
-        return None
+    检索与"精确同名优先"规则在 place_resolver 统一实现；这里只做模型转换，
+    同时保留函数名作为测试与调用方的最小接缝。
+    """
+    hit = resolve_place(name, city)
+    return hit.to_poi_info() if hit is not None else None
 
 
 def verify_extracted_place(place: ExtractedPlace, city: str, source_ref: str) -> CandidatePlace:

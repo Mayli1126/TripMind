@@ -102,13 +102,17 @@ def append_job_event(job_id: str, event: dict[str, Any]) -> None:
 
 
 def read_job_events(job_id: str, since_sequence: int) -> list[dict[str, Any]]:
-    raw = _get_client().lrange(f"trip:job:{job_id}:events", 0, -1)
-    events = []
-    for item in raw:
-        event = json.loads(item)
-        if event.get("sequence", 0) >= since_sequence:
-            events.append(event)
-    return events
+    """按 sequence 增量读事件（债 3：以前每次 lrange(0, -1) 全量读 + 全量解析）。
+
+    列表索引与 sequence 天然对齐：append_job_event 用 INCR 生成从 0 开始的
+    sequence 并按序 RPUSH，列表只增不删，所以 index == sequence。
+    于是直接 lrange(since, -1) 就是从 since 起的增量，连接越多、事件越长的
+    场景下不再为每个轮询连接重放整段历史。
+    """
+    # sequence 不会为负；防御性钳制一下，避免调用方传负数时 lrange 语义变成"倒数"。
+    since_sequence = max(0, since_sequence)
+    raw = _get_client().lrange(f"trip:job:{job_id}:events", since_sequence, -1)
+    return [json.loads(item) for item in raw]
 
 
 # ---------------------------------------------------------------------------
@@ -153,8 +157,12 @@ def schedule_retry(job_id: str, job_type: str, payload: dict[str, Any],
         }, maxlen=1000, approximate=False)
         return False
     delay = 60 * (2 ** attempt)
+    # 普通失败重试也带着断点走：断点里已经有前几步的检索结果，
+    # 整单重跑等于把模型调用和地图请求全部重付一遍。
+    # 内存模式没有 checkpointer，recover 会自然退化为新建任务。
+    retry_payload = {**payload, "recover": True}
     member=json.dumps(
-            {"job_id": job_id, "type": job_type, "payload": payload, "attempt": attempt + 1},
+            {"job_id": job_id, "type": job_type, "payload": retry_payload, "attempt": attempt + 1},
             ensure_ascii=False, default=str,
         )
     from redis.exceptions import WatchError
@@ -174,6 +182,80 @@ def schedule_retry(job_id: str, job_type: str, payload: dict[str, Any],
         except WatchError:
             return False
     return True
+
+
+# ---------------------------------------------------------------------------
+# 死信队列（债 2：以前只有 operations_service 读 xlen 做指标——没有消费者、
+# 没有告警、没有重放入口，任务反复失败后想救只能人去 Redis 里翻。
+# 这里提供"倒序读取 + 按 entry 手动重放"两个最小管理面能力，供管理员路由用。）
+# ---------------------------------------------------------------------------
+
+def read_dead_letters(count: int = 50) -> list[dict[str, Any]]:
+    """倒序读死信（最新失败排前面），payload 反序列化回字典方便展示。"""
+    entries = _get_client().xrevrange(_DEAD, count=count)
+    result = []
+    for entry_id, fields in entries:
+        try:
+            payload = json.loads(fields.get("payload") or "{}")
+        except (ValueError, TypeError):
+            payload = {}
+        result.append({
+            "entry_id": entry_id,
+            "job_id": fields.get("job_id", ""),
+            "type": fields.get("type", ""),
+            "failed_at": float(fields["failed_at"]) if fields.get("failed_at") else None,
+            "payload": payload,
+        })
+    return result
+
+
+def replay_dead_letter(entry_id: str) -> dict[str, Any]:
+    """把一条死信重新投递回执行流（仅限管理员手动触发）。
+
+    三道闸门，防止重放制造新的混乱：
+    - 任务记录已过期（24h TTL）→ expired：断点与状态都没了，无法原地重跑，
+      只能按 payload 里的 request 重新提交任务；
+    - 任务仍处于活跃状态 → rejected：死信多半是旧副本，不能与活跃执行打架；
+    - 只有终态（completed/failed/cancelled）才重置回 queued 重新入队。
+    """
+    client = _get_client()
+    entries = client.xrange(_DEAD, min=entry_id, max=entry_id)
+    if not entries:
+        return {"status": "not_found", "entry_id": entry_id}
+    _entry_id, fields = entries[0]
+    job_id = fields.get("job_id", "")
+    job_type = fields.get("type", "plan")
+    state = get_job_state(job_id)
+    if not state:
+        return {"status": "expired", "job_id": job_id}
+    if state.get("status") not in {"completed", "failed", "cancelled"}:
+        return {"status": "rejected", "job_id": job_id,
+                "current_status": state.get("status")}
+    try:
+        payload = json.loads(fields.get("payload") or "{}")
+    except (ValueError, TypeError):
+        return {"status": "corrupted", "job_id": job_id}
+    import time as _time
+    from ..config import get_settings
+    from ..services.job_admission import ADMISSION_KEY
+    now = _time.time()
+    # 终态写入时清过 admission 记录；重放必须补回，否则 worker 会按
+    # "admission_until 已过期"直接判死。owner 沿用任务记录里的原主。
+    until = now + get_settings().job_admission_max_age_seconds
+    owner = state.get("owner_id") or "internal"
+    with client.pipeline(transaction=True) as pipe:
+        pipe.xadd(_STREAM, {"job_id": job_id, "type": job_type,
+                            "payload": json.dumps(payload, ensure_ascii=False, default=str)})
+        pipe.hset(f"trip:job:{job_id}", mapping={
+            "status": "queued", "stage": "queued", "error": "", "data": "",
+            "waiting_input": "", "message": "管理员已从死信重放，等待执行",
+            "queued_at": str(now), "admission_until": str(until),
+            "updated_at": str(now),
+        })
+        pipe.hset(ADMISSION_KEY, job_id, json.dumps(dict(owner=owner, until=until)))
+        pipe.xdel(_DEAD, entry_id)
+        pipe.execute()
+    return {"status": "replayed", "job_id": job_id}
 
 
 def pop_due_retries() -> list[dict[str, Any]]:
@@ -275,6 +357,32 @@ def transition_job(job_id, allowed, **fields):
     return False
 
 
+def _delete_thread_checkpoints(job_id: str) -> None:
+    """任务进终态后删除 LangGraph 断点（债 1：checkpoint 只增不减）。
+
+    RedisSaver 写入的 checkpoint / checkpoint_blob / checkpoint_writes 键
+    默认永不过期；而任务记录 24h 就过期，之后连"这个断点属于哪个任务"
+    都对不上号。终态（completed/failed/cancelled）意味着不会再 resume，
+    断点已无用，直接删掉回收内存。
+    万一这条路径没跑到（worker 崩在终态写入前等），get_checkpointer 里
+    配置的 default_ttl 仍会兜底过期，两层防线互为补充。
+    """
+    try:
+        # 函数内导入避免循环依赖：planning_graph 也按需导入 redis_client。
+        from ..graphs.planning_graph import get_checkpointer
+
+        checkpointer = get_checkpointer()
+        if checkpointer is not None:
+            checkpointer.delete_thread(job_id)
+    except Exception as exc:
+        # 断点清理失败绝不能影响任务终态写入本身（那是主流程）；
+        # 只记一条诊断，TTL 依然会兜底过期。
+        from .task_trace import log
+
+        log({"service": "checkpoint", "operation": "delete_thread",
+             "status": "failed", "error_type": type(exc).__name__})
+
+
 def guarded_job_write(job_id, token, fields, allowed=None):
     """
     守卫式写入任务字段：仅当「任务存在 + 租约令牌匹配 + 状态合法」时才写入。
@@ -298,12 +406,18 @@ def guarded_job_write(job_id, token, fields, allowed=None):
                 values={k:json.dumps(v,ensure_ascii=False,default=str) if isinstance(v,(dict,list)) else '' if v is None else str(v) for k,v in fields.items()}
                 pipe.multi(); pipe.hset(key,mapping=values); pipe.expire(key,_JOB_TTL)
                 from ..services.job_admission import TERMINAL, ADMISSION_KEY
-                if fields.get('status') in TERMINAL:
+                is_terminal = fields.get('status') in TERMINAL
+                if is_terminal:
                     pipe.hdel(ADMISSION_KEY, job_id)
                     if state.get('retry_member'):
                         pipe.zrem(_RETRY,state['retry_member'])
                         pipe.hdel(key,'retry_member')
-                pipe.execute(); return True
+                pipe.execute()
+                # 断点清理放在事务提交之后：delete_thread 内部是"搜索+删除"多步
+                # 操作，塞不进上面的 WATCH 事务；且终态写入成功后才值得清理。
+                if is_terminal:
+                    _delete_thread_checkpoints(job_id)
+                return True
             except WatchError:
                 continue
     return False
@@ -339,7 +453,7 @@ def publish_job(job_id, job_type, payload, initial):
     raise RuntimeError('job_submission_contention')
 
 
-def resume_job(job_id,value):
+def resume_job(job_id,value,question_id=None):
     from redis.exceptions import WatchError
     key=f'trip:job:{job_id}'; client=_get_client()
     for _ in range(8):
@@ -350,6 +464,15 @@ def resume_job(job_id,value):
                 state=pipe.hgetall(key)
                 if state.get('status')!='waiting_input':
                     pipe.unwatch(); return False
+                # 用任务记录里的当前问题编号核对用户手里的卡片：
+                # 图断点在 Redis 下读不到 interrupt，这里是不依赖 saver 的那道闸。
+                # 只在双方都有编号时比对，老任务/老客户端无编号时放行。
+                if question_id:
+                    pending=json.loads(state.get('waiting_input') or '{}')
+                    current=pending.get('question_id')
+                    if current and current!=question_id:
+                        from fastapi import HTTPException
+                        raise HTTPException(409,'这张确认卡片已过期，请刷新后按最新提示重试')
                 server_time=client.time(); now_seconds=server_time[0]+server_time[1]/1e6
                 if float(state.get('admission_until') or 0) <= now_seconds:
                     from fastapi import HTTPException

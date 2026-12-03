@@ -1,0 +1,236 @@
+"""行程问答只读工具：weather_query（高德天气）与 web_research（联网模型薄包装）。
+
+适配 SimpleAgent 的 MCPToolAdapter 鸭子类型（expanded_tools / call_expanded），
+供行程问答 Agent 挂载。纪律：
+
+- 两个工具均为只读（read_only=True），SimpleAgent 的只读白名单直接接纳；
+- web_research 是带联网能力模型的薄包装：检索、交叉、汇总在模型内部完成，
+  本层只做结构化解析、来源校验、缓存与每日限额；
+- 来源 URL 与查询日期只落工具结果（诊断层），用户文案里不出现来源字样；
+- facts 定位为参考信息层，永不直接改变硬排程；
+- 查不到就如实返回空 facts，绝不编造。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import time
+from datetime import datetime
+from typing import Any, Callable, Optional
+from zoneinfo import ZoneInfo
+
+from ..infrastructure.database import application_database
+from ..infrastructure.task_trace import emit
+from .baidu_search_service import safe_source_url
+
+
+class ToolUnavailable(RuntimeError):
+    """工具不可用或预算耗尽；SimpleAgent 会收到 ok=false，不得据此编造。"""
+
+
+def _flag(name: str) -> bool:
+    return (os.getenv(name) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def assistant_tools_enabled() -> bool:
+    """挂载总开关：需要确认线上对话模型支持 function calling 后再打开。"""
+    return _flag("ASSISTANT_TOOLS_ENABLED")
+
+
+# ---------------------------------------------------------------------------
+# SimpleAgent 适配器（鸭子类型兼容 MCPToolAdapter）
+# ---------------------------------------------------------------------------
+
+class LocalToolAdapter:
+    """本地函数工具适配器：expanded_tools/call_expanded 与 MCPToolAdapter 对齐。"""
+
+    def __init__(self, name: str, description: str,
+                 tools: list[dict[str, Any]], executor: Callable[[str, dict], str]) -> None:
+        self.name = name
+        self.description = description
+        self.expandable = True
+        self._tools = tools
+        self._executor = executor
+
+    def expanded_tools(self) -> list[dict[str, Any]]:
+        return self._tools
+
+    def call_expanded(self, expanded_name: str, arguments: dict[str, Any]) -> str:
+        return self._executor(expanded_name, arguments)
+
+
+# ---------------------------------------------------------------------------
+# weather_query：高德天气，数据源与规划阶段共用（含 amap_service 自身缓存）
+# ---------------------------------------------------------------------------
+
+_WEATHER_SCHEMA = {
+    "type": "object",
+    "properties": {"city": {"type": "string", "description": "城市名，如：武汉"}},
+    "required": ["city"],
+    "additionalProperties": False,
+}
+
+
+def _weather_query(city: str) -> str:
+    from .amap_service import get_amap_service
+    forecast = get_amap_service().get_weather(city)
+    payload = {"ok": True, "city": city, "as_of": datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat(),
+               "forecast": [item.model_dump(mode="json") for item in forecast]}
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def _execute_weather(_name: str, arguments: dict[str, Any]) -> str:
+    city = str(arguments.get("city") or "").strip()
+    if not city:
+        return json.dumps({"ok": False, "error": "缺少 city 参数"}, ensure_ascii=False)
+    return _weather_query(city)
+
+
+# ---------------------------------------------------------------------------
+# web_research：联网模型薄包装 + 结构化契约解析
+# ---------------------------------------------------------------------------
+
+_WEBSEARCH_SYSTEM = (
+    "你是联网研究助手，通过真实网页检索回答旅行相关问题。只输出一个 JSON 对象，结构："
+    '{"facts":[{"type":"opening_hours|reservation|price|other","value":"事实内容",'
+    '"source_url":"https://...","as_of":"YYYY-MM-DD"}],"suggestions":["游览建议"]}'
+    "。每个事实必须来自真实检索结果并附来源网址；查不到就 facts 返回空数组，"
+    "不得编造、不得把推测写成事实。suggestions 最多 5 条。不输出代码围栏与说明文字。"
+)
+
+_WEB_RESEARCH_SCHEMA = {
+    "type": "object",
+    "properties": {"query": {"type": "string", "description": "要研究的问题，尽量具体"}},
+    "required": ["query"],
+    "additionalProperties": False,
+}
+
+
+def _websearch_llm():
+    from ..infrastructure.llm_client import LLMClient
+    model = (os.getenv("LLM_WEBSEARCH_MODEL") or "").strip()
+    if not model:
+        raise ToolUnavailable("未配置联网研究模型（LLM_WEBSEARCH_MODEL）")
+    client = LLMClient(model=model, temperature=0.2, max_tokens=2400)
+    extra: dict[str, Any] = {}
+    raw_extra = (os.getenv("LLM_WEBSEARCH_EXTRA") or "").strip()
+    if raw_extra:
+        try:
+            extra = json.loads(raw_extra)
+        except ValueError:
+            extra = {}
+    return client, extra
+
+
+def _parse_research(raw: str) -> dict[str, Any]:
+    """结构化优先，非法 JSON 降级为纯文本参考（不进 advisory）。"""
+    try:
+        match = re.search(r"\{.*\}", raw, re.DOTALL)
+        if not match:
+            raise ValueError("未找到 JSON")
+        data = json.loads(match.group(0))
+        if not isinstance(data, dict):
+            raise ValueError("非对象")
+    except ValueError:
+        return {"mode": "text", "summary": raw[:2000], "facts": [], "suggestions": []}
+    facts: list[dict[str, Any]] = []
+    for item in data.get("facts") or []:
+        if not isinstance(item, dict):
+            continue
+        value = str(item.get("value") or "").strip()
+        if not value:
+            continue
+        source = str(item.get("source_url") or "").strip()
+        # 来源只落诊断层；无效来源不丢弃事实，但标记为未溯源。
+        facts.append({"type": str(item.get("type") or "other")[:20], "value": value[:300],
+                      "source_url": source if safe_source_url(source) else "",
+                      "as_of": str(item.get("as_of") or "")[:10],
+                      "sourced": bool(safe_source_url(source))})
+    suggestions = [str(item).strip()[:200] for item in (data.get("suggestions") or []) if str(item).strip()][:5]
+    return {"mode": "structured", "facts": facts, "suggestions": suggestions}
+
+
+def _web_research_budget(db, day: str, limit: int) -> int:
+    db.execute("CREATE TABLE IF NOT EXISTS web_research_budget (day TEXT PRIMARY KEY, used INTEGER NOT NULL, last_at REAL NOT NULL)")
+    row = db.execute("SELECT used FROM web_research_budget WHERE day=?", (day,)).fetchone()
+    used = int(row[0]) if row else 0
+    if used >= limit:
+        raise ToolUnavailable("今日联网研究次数已用完，请明天再试")
+    db.execute("INSERT INTO web_research_budget(day,used,last_at) VALUES(?,?,?) ON CONFLICT(day) DO UPDATE SET used=excluded.used,last_at=excluded.last_at",
+               (day, used + 1, time.time()))
+    return used
+
+
+def _web_research(query: str) -> str:
+    query = query.strip()[:2000]
+    if not query:
+        raise ToolUnavailable("研究问题为空")
+    day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    limit = int(os.getenv("WEB_RESEARCH_DAILY_LIMIT") or 60)
+    cache_hours = float(os.getenv("WEB_RESEARCH_CACHE_HOURS") or 24)
+    key = hashlib.sha256(query.encode()).hexdigest()
+    with application_database.connection() as db:
+        db.execute("CREATE TABLE IF NOT EXISTS web_research_cache (key TEXT PRIMARY KEY, expires REAL NOT NULL, payload TEXT NOT NULL)")
+        cached = db.execute("SELECT payload FROM web_research_cache WHERE key=? AND expires>?",
+                            (key, time.time())).fetchone()
+        if cached:
+            emit("web_research", "invoke", "completed", hit=True)
+            return cached[0]
+    client, extra = _websearch_llm()
+    started = time.perf_counter()
+    try:
+        with application_database.connection() as db:
+            _web_research_budget(db, day, limit)
+        raw = client.invoke(
+            [{"role": "system", "content": _WEBSEARCH_SYSTEM},
+             {"role": "user", "content": query + "。今天是 " + day + "，注意信息时效。"}],
+            **({"extra_body": extra} if extra else {}),
+        )
+    except ToolUnavailable:
+        raise
+    except Exception as exc:
+        emit("web_research", "invoke", "failed", duration_ms=int((time.perf_counter() - started) * 1000),
+             error_type=type(exc).__name__)
+        raise ToolUnavailable("联网研究未能返回可靠结果，不能据此声称已核验") from None
+    result = {"ok": True, "query": query, "as_of": day, **_parse_research(raw)}
+    payload = json.dumps(result, ensure_ascii=False)
+    with application_database.connection() as db:
+        db.execute("DELETE FROM web_research_cache WHERE expires<=?", (time.time(),))
+        db.execute("INSERT OR REPLACE INTO web_research_cache VALUES(?,?,?)",
+                   (key, time.time() + cache_hours * 3600, payload))
+    emit("web_research", "invoke", "completed", hit=False,
+         duration_ms=int((time.perf_counter() - started) * 1000))
+    return payload
+
+
+def _execute_web_research(_name: str, arguments: dict[str, Any]) -> str:
+    return _web_research(str(arguments.get("query") or ""))
+
+
+# ---------------------------------------------------------------------------
+# 注册入口：按配置决定哪些工具存在；离线/未配置时注册表为空，行为退化为纯对话
+# ---------------------------------------------------------------------------
+
+def assistant_tool_adapters() -> list[LocalToolAdapter]:
+    adapters: list[LocalToolAdapter] = []
+    from ..config import get_settings
+    settings = get_settings()
+    if bool(getattr(settings, "amap_api_key", "").strip()):
+        adapters.append(LocalToolAdapter(
+            name="tripmind_local",
+            description="TripMind 本地只读查询",
+            tools=[{"name": "weather_query", "description": "查询中国城市实时与未来几天天气预报",
+                    "schema": _WEATHER_SCHEMA, "read_only": True}],
+            executor=_execute_weather,
+        ))
+    if (os.getenv("LLM_WEBSEARCH_MODEL") or "").strip():
+        adapters.append(LocalToolAdapter(
+            name="tripmind_research",
+            description="TripMind 联网研究",
+            tools=[{"name": "web_research", "description": "联网检索开放时间、预约政策、票价等时效信息，返回带来源的事实与建议",
+                    "schema": _WEB_RESEARCH_SCHEMA, "read_only": True}],
+            executor=_execute_web_research,
+        ))
+    return adapters

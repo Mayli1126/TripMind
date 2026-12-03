@@ -7,6 +7,10 @@ from pydantic_settings import BaseSettings
 from pydantic import Field
 from dotenv import load_dotenv
 
+from .infrastructure.applog import get_logger
+
+logger = get_logger(__name__)
+
 # 加载环境变量
 # 首先尝试加载当前目录的.env
 load_dotenv()
@@ -102,6 +106,9 @@ class Settings(BaseSettings):
     job_queue_capacity: int = Field(default=32, ge=1, le=10000)
     job_admission_max_age_seconds: int = Field(default=3600, ge=1800, le=86400)
     job_max_queue_wait_seconds: int = Field(default=120, ge=10, le=3600)
+    # 死信积压告警阈值（债 2）：dead 队列没有自动消费者，超过这个条数时
+    # 管理端诊断接口会给出显式告警，避免"任务反复失败后躺在死信里没人知道"。
+    dead_letter_alert_threshold: int = Field(default=10, ge=1, le=10000)
     plan_quota_per_day: int = 20         # 每客户端每日提交上限，0 表示不限
     guide_quota_per_day: int = 20        # 每客户端每日攻略解析上限（每次=1次LLM+多次高德查询）
     chat_quota_per_day: int = 100        # 每客户端每日需求对话轮数，与攻略解析配额分开
@@ -148,9 +155,9 @@ def validate_config():
         raise ValueError(error_msg)
 
     if warnings:
-        print("\n⚠️  配置警告:")
+        logger.warning("\n配置警告:")
         for w in warnings:
-            print(f"  - {w}")
+            logger.warning(f"  - {w}")
 
     return True
 
@@ -158,18 +165,18 @@ def validate_config():
 # 打印配置信息(用于调试)
 def print_config():
     """打印当前配置(隐藏敏感信息)"""
-    print(f"应用名称: {settings.app_name}")
-    print(f"版本: {settings.app_version}")
-    print(f"服务器: {settings.host}:{settings.port}")
-    print(f"高德地图API Key: {'已配置' if settings.amap_api_key else '未配置'}")
+    logger.info(f"应用名称: {settings.app_name}")
+    logger.info(f"版本: {settings.app_version}")
+    logger.info(f"服务器: {settings.host}:{settings.port}")
+    logger.info(f"高德地图API Key: {'已配置' if settings.amap_api_key else '未配置'}")
 
     # 检查LLM配置
     llm_api_key = os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
     llm_base_url = os.getenv("LLM_BASE_URL") or settings.openai_base_url
     llm_model = os.getenv("LLM_MODEL_ID") or settings.openai_model
 
-    print(f"LLM API Key: {'已配置' if llm_api_key else '未配置'}")
-    print(f"LLM Base URL: {llm_base_url}")
-    print(f"LLM Model: {llm_model}")
-    print(f"LLM最大输出: {settings.llm_max_tokens} tokens")
-    print(f"日志级别: {settings.log_level}")
+    logger.info(f"LLM API Key: {'已配置' if llm_api_key else '未配置'}")
+    logger.info(f"LLM Base URL: {llm_base_url}")
+    logger.info(f"LLM Model: {llm_model}")
+    logger.info(f"LLM最大输出: {settings.llm_max_tokens} tokens")
+    logger.info(f"日志级别: {settings.log_level}")

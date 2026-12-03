@@ -1,6 +1,7 @@
 """离线降级模板：与 Agent、工具连接和正常规划流程隔离。"""
 
-from ..models.schemas import TripRequest, TripPlan, DayPlan, Attraction, WeatherInfo, Location, Hotel, Budget
+from ..models.schemas import TripRequest, TripPlan, DayPlan, Attraction, WeatherInfo, Location, Budget
+from .hotel_factory import build_hotel
 from .trip_quality_service import trip_quality_service
 
 
@@ -126,18 +127,18 @@ def create_fallback_plan(request: TripRequest, reason: str = "外部工具或模
             ))
             total_attractions_cost += price
 
-        # 酒店(每天推荐一个)
+        # 酒店(每天推荐一个)。离线模板不知道真实住址，因此不填地址、不编坐标：
+        # 以前这里按城市中心加偏移造了一个"看起来能导航"的位置，比没有更危险。
         hotel_cost = cost_range[0] + (i * 37) % (cost_range[1] - cost_range[0])
         total_hotel_cost += hotel_cost
-        hotel = Hotel(
-            name=f"{request.city}{request.accommodation}第{i+1}晚",
-            address=f"{request.city}市中心区域",
-            location=Location(longitude=round(base_lng + i * 0.01, 6), latitude=round(base_lat + i * 0.005, 6)),
+        # 债 6：构造统一走工厂。name 留空 → 工厂自动落 budget_placeholder 档；
+        # 每晚的展示名用 placeholder_name 保持"第 N 晚"的可读性，但不会
+        # 被误标成"模型提名"（它不是模型给的，是模板文案）。
+        hotel = build_hotel(
+            accommodation=request.accommodation, nightly=hotel_cost,
+            placeholder_name=f"住宿预算（{request.accommodation}）第{i+1}晚",
             price_range=f"{cost_range[0]}-{cost_range[1]}元/晚",
-            rating=str(round(4.3 + (i % 3) * 0.2, 1)),
-            distance="距景点约1-3公里",
-            type=request.accommodation,
-            estimated_cost=hotel_cost,
+            price_note="离线参考模板按住宿档次预留的预算，不是具体酒店或实时报价",
         )
 
         # 天气信息

@@ -6,7 +6,10 @@ LLM 客户端实现已迁移至 app/infrastructure/llm_client.py（原生 OpenAI
 
 import os
 
+from ..infrastructure.applog import get_logger
 from ..infrastructure.llm_client import LLMClient
+
+logger = get_logger(__name__)
 
 # 延迟初始化，确保 .env 已加载。
 _llm_instance: LLMClient | None = None
@@ -28,8 +31,8 @@ def get_llm() -> LLMClient:
 
     if _llm_instance is None:
         _llm_instance = create_llm()
-        print(f"✅ LLM服务初始化成功")
-        print(f"   模型: {_llm_instance.model}")
-        print(f"   最大输出: {_llm_instance.max_tokens} tokens")
+        logger.info("LLM服务初始化成功")
+        logger.info(f"   模型: {_llm_instance.model}")
+        logger.info(f"   最大输出: {_llm_instance.max_tokens} tokens")
 
     return _llm_instance

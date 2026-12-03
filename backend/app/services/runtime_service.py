@@ -8,8 +8,11 @@ from threading import Lock
 from fastapi import HTTPException
 
 from ..config import get_settings
+from ..infrastructure.applog import get_logger
 from ..infrastructure.mcp_client import amap_manager_status, get_amap_manager
 from ..infrastructure.mcp_runtime import AMAP_SERVER_VERSION, MCP_VERSION, PYDANTIC_VERSION
+
+logger = get_logger(__name__)
 
 _warmup_lock = Lock()
 _state = {"phase": "not_started", "duration_ms": None, "error": ""}
@@ -25,8 +28,8 @@ def warmup_planning_runtime():
         _state.update(phase="ready", error="")
     except Exception as exc:
         _state.update(phase="failed", error="地图工具尚未就绪，请在同一运行环境执行 python -m app.services.mcp_setup prepare 后重新预热。")
-        print(_state["error"])
-        print(f"地图预热失败类型：{type(exc).__name__}（详细安装/启动日志见上方子进程输出）")
+        logger.error(_state["error"])
+        logger.error(f"地图预热失败类型：{type(exc).__name__}（详细安装/启动日志见上方子进程输出）")
         raise
     finally:
         _state["duration_ms"] = round((time.monotonic() - started) * 1000)

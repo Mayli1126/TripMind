@@ -12,6 +12,9 @@ from .auth import AuthMiddleware
 from .routes import auth
 from .routes import conversations
 from ..services.runtime_service import runtime_status, warmup_planning_runtime
+from ..infrastructure.applog import get_logger
+
+logger = get_logger(__name__)
 
 # 获取配置
 settings = get_settings()
@@ -61,36 +64,36 @@ async def startup_event():
     from ..services.advisory_refresh_service import initialize as initialize_advisories
     initialize_advisories()
     if not auth_service.has_admin():
-        print("账号系统已启用，请先运行 python -m app.services.auth_service create-admin --username admin 创建管理员。")
-    print("\n" + "="*60)
-    print(f"🚀 {settings.app_name} v{settings.app_version}")
-    print("="*60)
-    
+        logger.warning("账号系统已启用，请先运行 python -m app.services.auth_service create-admin --username admin 创建管理员。")
+    logger.info("\n" + "="*60)
+    logger.info(f"{settings.app_name} v{settings.app_version}")
+    logger.info("="*60)
+
     # 打印配置信息
     print_config()
-    
+
     # 验证配置
     try:
         validate_config()
-        print("\n✅ 配置验证通过")
+        logger.info("\n配置验证通过")
     except ValueError as e:
-        print(f"\n❌ 配置验证失败:\n{e}")
-        print("\n请检查.env文件并确保所有必要的配置项都已设置")
+        logger.error(f"\n配置验证失败:\n{e}")
+        logger.error("\n请检查.env文件并确保所有必要的配置项都已设置")
         raise
-    
-    print("\n" + "="*60)
-    print("📚 API文档: http://localhost:8000/docs")
-    print("📖 ReDoc文档: http://localhost:8000/redoc")
-    print("="*60 + "\n")
+
+    logger.info("\n" + "="*60)
+    logger.info("API文档: http://localhost:8000/docs")
+    logger.info("ReDoc文档: http://localhost:8000/redoc")
+    logger.info("="*60 + "\n")
 
     maps_ready = True
     if settings.mcp_warmup_on_startup:
-        print("正在离线预热地图工具；HTTP 进程启动不等于地图工具已就绪。")
+        logger.info("正在离线预热地图工具；HTTP 进程启动不等于地图工具已就绪。")
         try:
             await run_in_threadpool(warmup_planning_runtime)
         except Exception:
             maps_ready = False
-            print("地图预热未完成：账号和历史行程仍可访问，暂不启动规划 Worker。")
+            logger.warning("地图预热未完成：账号和历史行程仍可访问，暂不启动规划 Worker。")
     # 启动准备完成后再启动任务执行器，避免排队任务与工具安装争抢资源。
     if settings.redis_enabled and maps_ready:
         from ..infrastructure import redis_client
@@ -98,15 +101,15 @@ async def startup_event():
         if redis_client.redis_available():
             start_worker()
         else:
-            print("⚠️ Redis 不可达，规划暂不可用；请恢复 Redis，或显式设置 REDIS_ENABLED=false 后重启。")
+            logger.warning("Redis 不可达，规划暂不可用；请恢复 Redis，或显式设置 REDIS_ENABLED=false 后重启。")
 
 
 @app.on_event("shutdown")
 async def shutdown_event():
     """应用关闭事件"""
-    print("\n" + "="*60)
-    print("👋 应用正在关闭...")
-    print("="*60 + "\n")
+    logger.info("\n" + "="*60)
+    logger.info("应用正在关闭...")
+    logger.info("="*60 + "\n")
     if settings.redis_enabled:
         from ..services.planning_worker import stop_worker
         stop_worker()

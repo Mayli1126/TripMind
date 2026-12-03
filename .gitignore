@@ -89,3 +89,5 @@ pnpm-debug.log*
 .DS_Store
 Thumbs.db
 desktop.ini
+backend/evaluation/reports/
+.zcode/

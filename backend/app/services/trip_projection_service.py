@@ -68,10 +68,20 @@ def project_stored_plan(plan_json: str, request_json: str) -> tuple[TripRequest,
                 for item in day.schedule
             )
         ) * request.travelers)
-        plan.budget.total += ticket_total - old_total
+        delta = ticket_total - old_total
+        # 区间跟着点估计一起平移：统一走 Budget.shift()，不再手写 total_low += delta。
+        # 以前这里只手工挪 total/total_low/total_high，与 calculate_budget 的口径
+        # 是两份复制；现在平移逻辑收敛到模型方法上，改区间口径只需改一处。
+        # 老快照没有区间字段时 total_low/high 为 0，estimate_low/high 会自动退回
+        # total，这里的平移不会造成"区间为 0 所以不提示"的失真。
+        plan.budget.shift(delta)
         plan.budget.total_attractions = ticket_total
         plan.budget.per_person = round(plan.budget.total / request.travelers)
-        plan.budget.over_budget = request.budget_limit is not None and plan.budget.total > request.budget_limit
+        limit = request.budget_limit
+        plan.budget.over_budget = limit is not None and plan.budget.estimate_low > limit
+        plan.budget.budget_tight = (
+            limit is not None and plan.budget.estimate_low <= limit < plan.budget.estimate_high
+        )
         note = '景点/住宿优先高德人均消费参考；未知部分未计入，非门票或酒店实时报价。'
         if note not in plan.budget.calculation_note:
             plan.budget.calculation_note += note

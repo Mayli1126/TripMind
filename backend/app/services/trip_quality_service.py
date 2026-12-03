@@ -19,6 +19,16 @@ class TripQualityService:
 
     LOCAL_TRANSPORT_PER_PERSON_PER_DAY = 50
 
+    # 估算不确定度：来源越硬浮动越小。这些系数回答的是"这个数字本身有多不准"，
+    # 不是"用户可能多花多少"，因此不随人数、天数放大。
+    HOTEL_UNCERTAINTY_VERIFIED = 0.10   # 有高德人均消费，但仍不是房价
+    HOTEL_UNCERTAINTY_ESTIMATE = 0.25   # 按住宿档次估价
+    LOCAL_UNCERTAINTY_ROUTED = 0.10     # 逐段参考耗时/票价
+    LOCAL_UNCERTAINTY_ESTIMATE = 0.30   # 按每人每天估算
+    INTERCITY_UNCERTAINTY = 0.10        # 跨城参考价，无票务库存
+    TICKET_UNCERTAINTY = 0.10           # 已知票价
+    UNKNOWN_TICKET_PER_PERSON = 60      # 未知门票只加上限，不写进下限
+
     def finalize(
         self,
         plan: TripPlan,
@@ -81,7 +91,14 @@ class TripQualityService:
 
         if plan.budget.over_budget:
             warnings.append(
-                f"当前预估总费用约 ¥{plan.budget.total}，超出预算上限 ¥{request.budget_limit}。"
+                f"当前预估总费用 ¥{plan.budget.total_low}~¥{plan.budget.total_high}"
+                f"（点估计 ¥{plan.budget.total}），估算下限已超出预算上限 ¥{request.budget_limit}。"
+            )
+        elif plan.budget.budget_tight:
+            # 估算本身有误差时不弹确认，只提示；把"可能超"说成"已经超"会逼用户做无谓的取舍。
+            warnings.append(
+                f"预算接近上限：估算区间 ¥{plan.budget.total_low}~¥{plan.budget.total_high}，"
+                f"可能超过 ¥{request.budget_limit}；未知门票按上限预留，实际以购票为准。"
             )
 
         if not plan.data_sources:
@@ -474,24 +491,41 @@ class TripQualityService:
     ) -> Budget:
         from .price_reference_service import attraction_cost as price_for
         from math import ceil
-        attraction_cost = ceil(sum(
+
+        def spread(amount: float, uncertainty: float) -> tuple[float, float]:
+            return amount * (1 - uncertainty), amount * (1 + uncertainty)
+
+        ticket_amounts = [
             price_for(attraction)
             for day in plan.days
             for index, attraction in enumerate(day.attractions)
             if not day.schedule or any(item.item_type == "attraction" and item.related_index == index for item in day.schedule)
-        ) * request.travelers)
+        ]
+        known_ticket_sum = sum(ticket_amounts)
+        unknown_ticket_count = sum(
+            1 for d in plan.days for a in d.attractions if a.ticket_price is None and a.amap_average_cost is None
+        )
+        attraction_cost = ceil(known_ticket_sum * request.travelers)
+        attraction_low, attraction_high = spread(known_ticket_sum * request.travelers, self.TICKET_UNCERTAINTY)
+        # 未知门票没有依据，只加上限、不写下限；写进下限等于假装知道它免费。
+        attraction_high += unknown_ticket_count * request.travelers * self.UNKNOWN_TICKET_PER_PERSON
 
         # 预算仅统计本项目提供的项目，餐饮字段为历史协议兼容而保留。
         meal_cost = 0
 
         # 入住晚数通常比旅行天数少 1。每天推荐的酒店只取对应入住夜晚。
         hotel_nights = max(request.travel_days - 1, 0)
-        hotel_cost = ceil(sum(
-            (day.hotel.amap_average_cost * request.travelers if day.hotel.amap_average_cost is not None
-             else day.hotel.estimated_cost * request.rooms)
-            for day in plan.days[:hotel_nights]
-            if day.hotel is not None
-        ))
+        hotel_units = []
+        for day in plan.days[:hotel_nights]:
+            if day.hotel is None:
+                continue
+            if day.hotel.amap_average_cost is not None:
+                hotel_units.append((day.hotel.amap_average_cost * request.travelers, self.HOTEL_UNCERTAINTY_VERIFIED))
+            else:
+                hotel_units.append((day.hotel.estimated_cost * request.rooms, self.HOTEL_UNCERTAINTY_ESTIMATE))
+        hotel_cost = ceil(sum(amount for amount, _ in hotel_units))
+        hotel_low = sum(spread(amount, u)[0] for amount, u in hotel_units)
+        hotel_high = sum(spread(amount, u)[1] for amount, u in hotel_units)
 
         journey_count = 2 if request.trip_type == "round_trip" else 1
         intercity_cost = 0 if request.destination_only else (
@@ -524,8 +558,27 @@ class TripQualityService:
         transport_cost = intercity_cost + local_cost
         total = attraction_cost + meal_cost + hotel_cost + transport_cost
 
+        local_uncertainty = self.LOCAL_UNCERTAINTY_ROUTED if routed else self.LOCAL_UNCERTAINTY_ESTIMATE
+        local_low, local_high = spread(local_cost, local_uncertainty)
+        intercity_low, intercity_high = spread(intercity_cost, self.INTERCITY_UNCERTAINTY)
+        total_low = ceil(attraction_low + hotel_low + local_low + intercity_low + meal_cost)
+        total_high = ceil(attraction_high + hotel_high + local_high + intercity_high + meal_cost)
+        verified_nights = sum(1 for day in plan.days[:hotel_nights] if day.hotel and day.hotel.amap_average_cost is not None)
+        hotel_basis = (
+            f"住宿按高德人均消费±{int(self.HOTEL_UNCERTAINTY_VERIFIED * 100)}%"
+            if hotel_units and verified_nights == len(hotel_units) else
+            f"住宿按档次估价±{int(self.HOTEL_UNCERTAINTY_ESTIMATE * 100)}%"
+            if hotel_units else "住宿未计"
+        )
+        uncertainty_note = (
+            f"估算区间 ¥{total_low}~¥{total_high}：已知票价与跨城参考价按±{int(self.TICKET_UNCERTAINTY * 100)}%，"
+            f"{'市内逐段按±' + str(int(local_uncertainty * 100)) + '%' if routed else '市内交通按每人每天估算±' + str(int(local_uncertainty * 100)) + '%'}，"
+            f"{hotel_basis}；{unknown_ticket_count}处未知门票仅按每人¥{self.UNKNOWN_TICKET_PER_PERSON}计入上限。"
+            "区间代表估算误差，不是报价范围。"
+        )
+
         return Budget(
-            unknown_ticket_count=sum(a.ticket_price is None and a.amap_average_cost is None for d in plan.days for a in d.attractions),
+            unknown_ticket_count=unknown_ticket_count,
             total_attractions=attraction_cost,
             total_hotels=hotel_cost,
             total_meals=meal_cost,
@@ -533,16 +586,26 @@ class TripQualityService:
             intercity_transportation=intercity_cost,
             local_transportation=local_cost,
             total=total,
+            total_low=total_low,
+            total_high=total_high,
+            uncertainty_note=uncertainty_note,
             per_person=round(total / request.travelers),
             budget_limit=request.budget_limit,
-            over_budget=request.budget_limit is not None and total > request.budget_limit,
+            # 只有"估算下限都超了"才算确认超支；点估计超、区间未超只算接近上限。
+            # 旧快照没有区间字段时 estimate_low 退回 total，行为与旧逻辑一致。
+            over_budget=request.budget_limit is not None and total_low > request.budget_limit,
+            budget_tight=(
+                request.budget_limit is not None
+                and total_low <= request.budget_limit < total_high
+            ),
             calculation_note=(
                 f"按 {request.travelers} 人、{request.rooms} 间房计算；"
                 f"住宿按 {hotel_nights} 晚；"
-                f"景点价格未知 {sum(a.ticket_price is None and a.amap_average_cost is None for d in plan.days for a in d.attractions)} 处未计入总额；总额不是完整报价；"
+                f"景点价格未知 {unknown_ticket_count} 处未计入总额；总额不是完整报价；"
                 + ("市内按实际排程逐段汇总，公交按人数、驾车按每4人一车；未定位车站接驳按15元/人/段预留（机场实际费用可能远高于此），餐厅绕行未计；" if routed else
                    f"市内交通按每人每天¥{self.LOCAL_TRANSPORT_PER_PERSON_PER_DAY}估算；")
                 + "景点/住宿优先按高德人均消费×人数计算，住宿另乘晚数；这不是门票或房价。缺失时使用已标注的静态参考/AI估价/房间预算；AI房费按间数乘晚数，未知部分未计入。AI价格依赖已有知识，未核验实时价格。"
+                + uncertainty_note
                 + ('仅含目的地内费用，不查询或计入往返目的地的车票。' if request.destination_only
                    else f"跨城交通按{'往返' if request.trip_type == 'round_trip' else '单程'}参考价计算。")
             ),
@@ -715,8 +778,11 @@ class TripQualityService:
                 f"天气 {w.date}：白天{w.day_weather}{w.day_temp}°C，夜间{w.night_temp}°C，{w.wind_direction}风{w.wind_power}"
             )
         if plan.budget:
-            over = "，已超预算" if plan.budget.over_budget else ""
-            lines.append(f"预算：总 {plan.budget.total} 元，人均 {plan.budget.per_person} 元{over}")
+            over = "，已超预算" if plan.budget.over_budget else ("，接近预算上限" if plan.budget.budget_tight else "")
+            lines.append(
+                f"预算：总 {plan.budget.total} 元（估算区间 {plan.budget.estimate_low}~{plan.budget.estimate_high} 元），"
+                f"人均 {plan.budget.per_person} 元{over}"
+            )
         if plan.intercity_journey:
             j = plan.intercity_journey
             lines.append(
@@ -755,6 +821,8 @@ class TripQualityService:
             )
         if plan.budget and plan.budget.over_budget:
             tips.append("当前安排略超预算，可减少收费景点或改住经济型酒店")
+        elif plan.budget and plan.budget.budget_tight:
+            tips.append("当前估算接近预算上限，多留一点门票弹性，以实际购票价格为准")
         paid = [
             a.name
             for day in plan.days

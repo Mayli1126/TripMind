@@ -48,23 +48,7 @@
       </div>
     </nav>
 
-    <a-alert
-      v-if="tripPlan && tripPlan.warnings?.length"
-      :type="tripPlan.is_fallback ? 'warning' : 'info'"
-      :message="tripPlan.is_fallback ? '当前为降级参考计划' : '出行前核实提醒'"
-      show-icon
-      class="quality-alert"
-    >
-      <template #action>
-        <a-button v-if="tripPlan.is_fallback" size="small" @click="goBack">调整条件并重试</a-button>
-      </template>
-      <template #description>
-        <ul class="warning-list">
-          <li v-for="warning in tripPlan.warnings || []" :key="warning">{{ warning }}</li>
-        </ul>
-      </template>
-    </a-alert>
-
+    <!-- 诊断警告保留在后端数据中，结果页只展示游玩内容。 -->
     <div v-if="tripPlan" class="content-wrapper">
       <!-- 主内容区 -->
       <div class="main-content">
@@ -79,8 +63,9 @@
               <div class="stat" v-if="tripPlan.budget">
                 <span class="stat-label">预估总费用</span>
                 <strong>¥{{ tripPlan.budget.total }}</strong>
+                <small v-if="budgetRangeLabel" class="budget-range">估算 {{ budgetRangeLabel }}</small>
                 <small :class="{ 'over-budget': tripPlan.budget.over_budget }">
-                  {{ tripPlan.budget.over_budget ? '超出预算' : `人均 ¥${tripPlan.budget.per_person}` }}
+                  {{ tripPlan.budget.over_budget ? '超出预算' : tripPlan.budget.budget_tight ? '接近预算上限' : `人均 ¥${tripPlan.budget.per_person}` }}
                 </small>
               </div>
               <div class="stat" v-if="tripPlan.optimization_summary">
@@ -160,10 +145,6 @@
             </div>
           </div>
           <div class="route-tools"><h2 class="day-route-title" :title="day.theme || ''">当天路线</h2><button class="add-place" :disabled="assistantUnavailable" @click="openPlacePicker(day.day_index, day.attractions.length)">＋ 添加地点</button></div>
-          <p class="detail-description">游玩约 {{ durationLabel(dayDuration(day).visit) }} · 交通约 {{ durationLabel(dayDuration(day).transport) }} · 合计约 {{ durationLabel(dayDuration(day).total) }}。按顺序自由安排出发与用餐，不限定具体起止钟点。</p>
-          <p v-for="note in day.timing_notes || []" :key="note" class="detail-description">{{ note }}</p>
-          <p v-if="day.arrangement_reason" class="detail-description">安排理由：{{ day.arrangement_reason }}</p>
-          <p v-if="day.attractions.length === 1 && day.single_place_reason" class="detail-description">{{ day.single_place_reason }}</p>
           <div v-if="weatherOfDay(day.date)" class="weather-strip" :class="{ [`wx-${weatherOfDay(day.date)!.tone}`]: true }">
             <span class="wx-now">{{ weatherOfDay(day.date)!.text }}</span>
             <span class="wx-temps">{{ weatherOfDay(day.date)!.day_temp }}°C / 夜间 {{ weatherOfDay(day.date)!.night_temp }}°C</span>
@@ -191,7 +172,7 @@
                   @mouseenter="highlightMarker(`hotel:${day.day_index}`, true)" @mouseleave="highlightMarker(`hotel:${day.day_index}`, false)">
                   <span class="hotel-symbol" aria-hidden="true">住</span>
                   <span class="hotel-row-copy"><small>当天住宿</small><strong>{{ day.hotel.name || '酒店待选择' }}</strong>
-                    <span>{{ day.hotel.address || day.hotel.type || day.accommodation || '具体位置待确认' }}</span></span>
+                    <span>{{ hotelLocationLabel(day.hotel) }}</span></span>
                   <ResultIcon class="stop-arrow" name="right" />
                 </button>
                 <p v-for="leg in day.schedule.filter(item => item.item_type === 'hotel')" :key="leg.stable_id" class="detail-description">返回住宿：{{ leg.description }}<small> · {{ leg.notes }}</small></p>
@@ -317,12 +298,13 @@
             </div>
             <div class="budget-item">
               <div class="budget-label">预算状态</div>
-              <div class="budget-value">{{ tripPlan.budget.over_budget ? '已超预算' : '预算内' }}</div>
+              <div class="budget-value">{{ tripPlan.budget.over_budget ? '已超预算' : tripPlan.budget.budget_tight ? '接近上限' : '预算内' }}</div>
             </div>
           </div>
           <div class="budget-total">
             <span class="total-label">预估总费用</span>
             <span class="total-value">¥{{ tripPlan.budget.total }}</span>
+            <small v-if="budgetRangeLabel" class="budget-range">估算区间 {{ budgetRangeLabel }}，非报价范围</small>
           </div>
           <p class="budget-note">{{ tripPlan.budget.calculation_note }}</p>
           </template>
@@ -467,7 +449,6 @@ import { manualRevisionOperations, revisionFailure } from '@/services/revision'
 import { computed, ref, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
-  Alert as AAlert,
   BackTop as ABackTop,
   Button as AButton,
   Card as ACard,
@@ -591,6 +572,13 @@ const validMapLocation = (location: Attraction['location'] | Hotel['location']) 
     && (location.longitude !== 0 || location.latitude !== 0)
 }
 const validHotelLocation = (hotel: Hotel) => validMapLocation(hotel.location)
+// 住宿来源决定展示口径：未核实的酒店绝不显示地址，避免把模型提名的名字当成已确认位置。
+const hotelLocationLabel = (hotel: Hotel) => {
+  if (hotel.source === 'model_named') return '模型提名，位置未核实'
+  if (hotel.source === 'budget_placeholder' || !hotel.source && !hotel.address) return '仅预算预留，尚未选定酒店'
+  if (hotel.source === 'map_verified') return hotel.address || '地点已核实，门牌地址待补全'
+  return hotel.address || hotel.type || '具体位置待确认'
+}
 // 点击地点时聚焦附近区域，切换日期时仍展示当天完整路线。
 const PLACE_FOCUS_ZOOM = 15
 const selectHotel = (hotel: Hotel, dayIndex: number) => {
@@ -641,6 +629,13 @@ watch(
 const totalAttractions = computed(
   () => (tripPlan.value?.days || []).reduce((sum, day) => sum + day.attractions.length, 0)
 )
+// 估算区间只在有上下界且确实有宽度时展示，避免历史数据出现"¥800 ~ ¥0"这种噪声。
+const budgetRangeLabel = computed(() => {
+  const budget = tripPlan.value?.budget
+  if (!budget?.total_high || budget.total_low == null) return ''
+  if (budget.total_low >= budget.total_high) return ''
+  return `¥${budget.total_low} ~ ¥${budget.total_high}`
+})
 // 天气摘要（hero 条用）：首日天气 + 全程温度区间
 const weatherBrief = computed(() => {
   const weather = tripPlan.value?.weather_info || []
@@ -949,12 +944,6 @@ const durationLabel = (minutes: number) => {
   return hours ? `${hours}小时${rest ? `${rest}分钟` : ''}` : `${rest}分钟`
 }
 const suitableTimeLabel = (slot?: string) => ({ day: ' · 建议白天', evening: ' · 建议傍晚或晚间', night: ' · 建议晚间' }[slot || ''] || '')
-// 同时兼容旧行程，合计包含返酒店接驳，不把餐饮或等待算成游玩。
-const dayDuration = (day: DayPlan) => {
-  const visit = day.visit_minutes ?? day.attractions.reduce((sum, place) => sum + place.visit_duration, 0)
-  const transport = day.transport_minutes ?? (day.schedule || []).filter(item => ['transport', 'hotel'].includes(item.item_type)).reduce((sum, item) => sum + item.duration_minutes, 0)
-  return { visit, transport, total: visit + transport }
-}
 // 交通切换只更新当前查看结果，不创建行程或历史版本。
 async function selectTransport(segment: ScheduleItem, mode: TransportMode) {
   if (transportSaving.value || assistantUnavailable.value || !tripPlan.value || !tripRequest.value) return
@@ -964,9 +953,9 @@ async function selectTransport(segment: ScheduleItem, mode: TransportMode) {
       plan: tripPlan.value, request: tripRequest.value, segment_id: segment.stable_id, mode
     })
     tripPlan.value = plan
-    message.success('已切换交通方式，更新当天耗时和参考预算，不新增版本')
-  } catch (error: any) {
-    message.error(error.response?.data?.detail || '切换失败，已保留原交通方式')
+    // 选中态和路线直接反映切换结果，不弹出耗时、预算或版本说明。
+  } catch {
+    message.error('切换失败，已保留原交通方式，请稍后重试')
   } finally { transportSaving.value = false }
 }
 
@@ -1821,16 +1810,6 @@ const redrawRoutes = async () => {
   padding: 40px 20px;
 }
 
-.quality-alert {
-  max-width: 1400px;
-  margin: 0 auto 20px;
-}
-
-.warning-list {
-  margin: 8px 0 0;
-  padding-left: 20px;
-}
-
 .budget-note {
   margin: 12px 0 0;
   color: #666;
@@ -2183,12 +2162,32 @@ const redrawRoutes = async () => {
 
 .budget-total {
   display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
   justify-content: space-between;
   align-items: center;
   padding: 16px;
   background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
   border-radius: 8px;
   color: white;
+}
+
+/* 估算区间是说明而非结论，压到总额下方一行，避免和总价抢视觉重心 */
+.budget-range {
+  font-size: 12px;
+  font-weight: 400;
+  opacity: 0.85;
+  color: inherit;
+}
+
+.budget-total .budget-range {
+  flex-basis: 100%;
+}
+
+/* 概览卡是纵向排列，区间用中性色，不能沿用"人均"的绿色成功态 */
+.hero-stats .stat small.budget-range {
+  color: #97a2b4;
+  font-size: 11px;
 }
 
 .total-label {

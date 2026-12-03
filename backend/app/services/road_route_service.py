@@ -171,9 +171,18 @@ class RoadRouteResolver:
             seconds = float(part["duration"])
             if mode == "transit":
                 # route.distance 只表示步行距离，不代表整段公共交通行程。
-                meters = sum(float(s.get("walking", {}).get("distance") or 0)
-                             + sum(float(b.get("distance") or 0) for b in s.get("bus", {}).get("buslines", [])[:1])
-                             for s in part.get("segments", []))
+                # 高德坑：空步行段返回 [] 而不是 {}，buslines 元素也可能是裸值，逐层判型。
+                meters = 0.0
+                for seg in part.get("segments", []) or []:
+                    if not isinstance(seg, dict):
+                        continue
+                    walking = seg.get("walking")
+                    if isinstance(walking, dict):
+                        meters += float(walking.get("distance") or 0)
+                    bus = seg.get("bus")
+                    buslines = bus.get("buslines") if isinstance(bus, dict) else None
+                    if isinstance(buslines, list) and buslines and isinstance(buslines[0], dict):
+                        meters += float(buslines[0].get("distance") or 0)
             else:
                 meters = float(part["distance"])
             raw_cost = (meters / 1000 * .8 + float(part.get("tolls") or 0)) if self_drive else 0 if mode in {"walking", "cycling"} else route.get("taxi_cost") if driving else part.get("cost")
@@ -195,6 +204,6 @@ class RoadRouteResolver:
                     while len(_CACHE) > 512:
                         _CACHE.popitem(last=False)
             return result.model_copy(deep=True)
-        except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError, ProviderBusyError):
+        except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError, AttributeError, ProviderBusyError):
             emit('map_route','fallback','degraded',reason='query_or_parse_failed')
             return fallback

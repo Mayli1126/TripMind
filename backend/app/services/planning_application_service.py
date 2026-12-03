@@ -35,6 +35,14 @@ def submit_plan(raw_request, request: TripRequest) -> PlanningJobResponse:
     return submit_once(raw_request, "plan", payload, create)
 
 
+def _revision_summary(raw_request, request: TripRequest) -> str:
+    """修订链路专用：尽力取会话摘要消解指代；摘要不可用不阻塞修改本身。"""
+    try:
+        return summary_for(raw_request.state.user["id"], request.conversation_id, "planner")[0][:4200]
+    except Exception:
+        return ""
+
+
 def submit_revision(raw_request, request: TripRevisionRequest) -> PlanningJobResponse:
     """独立修改接口沿用任务服务的版本语义。"""
     payload = request.model_dump(mode="json")
@@ -44,6 +52,8 @@ def submit_revision(raw_request, request: TripRevisionRequest) -> PlanningJobRes
     def create(job_id):
         prepared = request.trip_request.model_copy(deep=True)
         _prepare_request(raw_request, prepared)
+        # 修订解析需要会话摘要消解指代（"昨天说的那个"）；服务端生成，不信任客户端。
+        prepared.conversation_context = _revision_summary(raw_request, prepared)
         return planning_job_service.create_revision(
             prepared, request.plan, request.instruction,
             base_version=request.base_version, job_id=job_id,
@@ -60,6 +70,7 @@ def submit_saved_revision(raw_request, trip_id: str, payload, load_trip: Callabl
         trip = load_trip(trip_id, payload.base_version)
         prepared = trip.request.model_copy(deep=True)
         _prepare_request(raw_request, prepared)
+        prepared.conversation_context = _revision_summary(raw_request, prepared)
         return planning_job_service.create_revision(
             prepared, trip.plan, payload.instruction,
             base_version=trip.current_version, job_id=job_id,

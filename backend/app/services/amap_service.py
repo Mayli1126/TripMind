@@ -4,6 +4,7 @@ from collections import OrderedDict
 from typing import List, Dict, Any, Optional, TYPE_CHECKING
 from ..config import get_settings
 from ..models.schemas import Location, POIInfo, WeatherInfo, TransportationOption
+from ..infrastructure.applog import get_logger
 import json
 import random
 import re
@@ -14,6 +15,8 @@ import requests
 
 if TYPE_CHECKING:
     from ..infrastructure.mcp_client import MCPToolAdapter
+
+logger = get_logger(__name__)
 
 # 全局MCP工具实例
 _amap_mcp_tool = None
@@ -246,7 +249,7 @@ def get_amap_mcp_tool() -> "MCPToolAdapter":
 
         _amap_mcp_tool = MCPToolAdapter(get_amap_manager())
 
-        print(f"✅ 高德地图MCP工具初始化成功")
+        logger.info("高德地图MCP工具初始化成功")
 
     return _amap_mcp_tool
 
@@ -309,7 +312,7 @@ class AmapService:
                 ensure_ascii=False,
                 default=str
             )
-            print(f"POI搜索结果: {result_preview[:200]}...")
+            logger.debug(f"POI搜索结果: {result_preview[:200]}...")
 
             items = [
                 item for item in _find_list(result_, "pois", "results")
@@ -367,7 +370,7 @@ class AmapService:
             return pois
 
         except Exception as e:
-            print(f"❌ POI搜索失败: {str(e)}")
+            logger.error(f"POI搜索失败: {str(e)}")
             raise RuntimeError(f"POI搜索失败: {e}") from e
 
     def _search_poi_cached_direct(
@@ -574,7 +577,7 @@ class AmapService:
                     raise AmapRateLimitError(
                         f"高德 POI 详情查询触发频率限制: {message}"
                     )
-                print(f"⚠️ 高德 POI 详情返回错误（poi_id={poi_id}）: {message}")
+                logger.warning(f"高德 POI 详情返回错误（poi_id={poi_id}）: {message}")
                 return None
             # 顶层直接是 POI 对象
             if isinstance(detail_, dict) and detail_.get("name"):
@@ -587,7 +590,7 @@ class AmapService:
         except AmapRateLimitError:
             raise
         except Exception as exc:
-            print(f"⚠️ POI 详情获取失败（poi_id={poi_id}）: {exc}")
+            logger.warning(f"POI 详情获取失败（poi_id={poi_id}）: {exc}")
             return None
     
     def get_weather(self, city: str) -> List[WeatherInfo]:
@@ -628,7 +631,7 @@ class AmapService:
                 ensure_ascii=False,
                 default=str
             )
-            print(f"天气查询结果: {result_preview[:200]}...")
+            logger.debug(f"天气查询结果: {result_preview[:200]}...")
             
             casts = _find_list(result_, "casts", "forecasts", "weather")
             if casts and isinstance(casts[0], dict) and isinstance(casts[0].get("casts"), list):
@@ -651,7 +654,7 @@ class AmapService:
             return weather
             
         except Exception as e:
-            print(f"❌ 天气查询失败: {str(e)}")
+            logger.error(f"天气查询失败: {str(e)}")
             raise RuntimeError(f"天气查询失败: {e}") from e
     
     def plan_route(
@@ -716,7 +719,7 @@ class AmapService:
                 ensure_ascii=False,
                 default=str
             )
-            print(f"路线规划结果: {result_preview[:200]}...")
+            logger.debug(f"路线规划结果: {result_preview[:200]}...")
             
             candidates = _find_list(result_, "paths", "transits", "routes")
             if not candidates or not isinstance(candidates[0], dict):
@@ -732,7 +735,7 @@ class AmapService:
             }
             
         except Exception as e:
-            print(f"❌ 路线规划失败: {str(e)}")
+            logger.error(f"路线规划失败: {str(e)}")
             raise RuntimeError(f"路线规划失败: {e}") from e
     
     def geocode(self, address: str, city: Optional[str] = None) -> Optional[Location]:
@@ -762,7 +765,7 @@ class AmapService:
                 ensure_ascii=False,
                 default=str
             )
-            print(f"地理编码结果: {result_preview[:200]}...")
+            logger.debug(f"地理编码结果: {result_preview[:200]}...")
 
             geocodes = _find_list(result_, "geocodes", "results")
             location = _parse_location(geocodes[0].get("location")) if geocodes and isinstance(geocodes[0], dict) else None
@@ -773,7 +776,7 @@ class AmapService:
             return location
 
         except Exception as e:
-            print(f"❌ 地理编码失败: {str(e)}")
+            logger.error(f"地理编码失败: {str(e)}")
             raise RuntimeError(f"地理编码失败: {e}") from e
 
     def search_restaurants(self, keywords: str, city: str, location: Optional[Location] = None, radius: int = 2000) -> List[POIInfo]:
@@ -799,7 +802,7 @@ class AmapService:
                     radius=radius,
                 )
             except Exception as exc:
-                print(f"❌ 餐厅搜索失败: {exc}")
+                logger.warning(f"餐厅搜索失败: {exc}")
                 return []
 
         try:
@@ -838,12 +841,12 @@ class AmapService:
                     tel=str(item["tel"]) if item.get("tel") else None,
                 ))
             if not pois:
-                print(f"⚠️ 未搜索到{keywords}相关餐厅，尝试扩大范围")
+                logger.warning(f"未搜索到{keywords}相关餐厅，尝试扩大范围")
                 return []
             return pois
             
         except Exception as e:
-            print(f"❌ 餐厅搜索失败: {str(e)}")
+            logger.warning(f"餐厅搜索失败: {str(e)}")
             return []
 
     def get_poi_detail(self, poi_id: str) -> Dict[str, Any]:
@@ -870,7 +873,7 @@ class AmapService:
                 ensure_ascii=False,
                 default=str
             )
-            print(f"POI详情结果: {result_preview[:200]}...")
+            logger.debug(f"POI详情结果: {result_preview[:200]}...")
 
 
 
@@ -883,7 +886,7 @@ class AmapService:
             return {"raw": result}
 
         except Exception as e:
-            print(f"❌ 获取POI详情失败: {str(e)}")
+            logger.warning(f"获取POI详情失败: {str(e)}")
             return {}
 
     def get_transportation_options(
@@ -904,10 +907,10 @@ class AmapService:
             交通方式选项列表
         """
         try:
-            print(f"查询通勤费用: {origin_city} -> {destination_city}")
+            logger.debug(f"查询通勤费用: {origin_city} -> {destination_city}")
             return self._get_fallback_transportation_options(origin_city, destination_city)
         except Exception as e:
-            print(f"通勤费用查询失败: {str(e)}")
+            logger.warning(f"通勤费用查询失败: {str(e)}")
             return self._get_fallback_transportation_options(origin_city, destination_city)
 
     def _get_fallback_transportation_options(

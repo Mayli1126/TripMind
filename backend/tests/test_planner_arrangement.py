@@ -247,3 +247,44 @@ class PlannerArrangementTests(unittest.TestCase):
         self.assertEqual(feedback.conflicts, [])
         self.assertEqual([a.stable_id for d in result.days for a in d.attractions], ['place-0', 'place-1'])
         llm.invoke.assert_called_once()
+
+    def test_repair_payload_descriptions_drop_source_quotes(self):
+        """payload 减负：介绍只取重点，"资料依据"引用与交通备注不进修复输入。"""
+        plan, request = fixture()
+        old = plan.days[0].attractions[0]
+        plan.days[0].attractions[0] = old.model_copy(update={
+            'description': '适合慢逛的海滨公园；资料依据：' + '引用内容' * 80})
+        llm = Mock(max_tokens=8192)
+        llm.invoke.return_value = json.dumps({'days': [
+            {'date': request.start_date, 'ordered_place_ids': ['place-0']},
+            {'date': request.end_date, 'ordered_place_ids': ['place-1']}]})
+        with patch('app.services.road_route_service.RoadRouteResolver', return_value=None):
+            repair_planning_once(plan, request, llm)
+        messages = llm.invoke.call_args[0][0]
+        payload = json.loads(messages[-1]['content'])
+        place = payload['current_days'][0]['places'][0]
+        self.assertEqual(place['description'], '适合慢逛的海滨公园')
+        for ref in payload['current_days'][0]['transport_references']:
+            self.assertNotIn('note', ref)
+
+    def test_repair_payload_prefers_structured_reason_first(self):
+        """候选的结构化推荐理由优先于拼好的 description 全文。"""
+        from app.models.candidate import CandidatePlace
+        plan, request = fixture()
+        matched = CandidatePlace(
+            candidate_id='match-0', canonical_name=plan.days[0].attractions[0].name,
+            city='杭州', poi_id=plan.days[0].attractions[0].poi_id,
+            location=plan.days[0].attractions[0].location, fact_status='verified',
+            recommendation_reasons=['亲子友好的海滨公园，傍晚散步佳', '资料依据：' + '长引用' * 60])
+        request = request.model_copy(update={'candidate_places': [matched]})
+        llm = Mock(max_tokens=8192)
+        llm.invoke.return_value = json.dumps({'days': [
+            {'date': request.start_date, 'ordered_place_ids': ['place-0']},
+            {'date': request.end_date, 'ordered_place_ids': ['place-1']}]})
+        with patch('app.services.road_route_service.RoadRouteResolver', return_value=None):
+            repair_planning_once(plan, request, llm)
+        messages = llm.invoke.call_args[0][0]
+        payload = json.loads(messages[-1]['content'])
+        place = payload['current_days'][0]['places'][0]
+        self.assertEqual(place['description'], '亲子友好的海滨公园，傍晚散步佳')
+        self.assertNotIn('资料依据', json.dumps(payload, ensure_ascii=False))

@@ -6,8 +6,7 @@
     <div class="stay-copy">
       <span v-if="hotel?.type || accommodation" class="stay-type">{{ hotel?.type || accommodation }}</span>
       <h3>{{ hotel?.name || '酒店待选择' }}</h3>
-      <p v-if="hotel?.address" class="stay-address">{{ hotel.address }}</p>
-      <p v-else class="stay-address">{{ hotel?.name ? '具体位置请在预订时确认' : '尚未推荐具体酒店，可在行程对话中补充住宿要求。' }}</p>
+      <p class="stay-address" :class="{ 'stay-address-muted': !hotel?.address }">{{ stayLocationNote }}</p>
     </div>
     <div class="stay-price">
       <span>{{ hotel?.amap_average_cost != null ? '高德人均消费参考' : hotel?.price_source === 'llm_estimate' ? 'AI房费估价' : '住宿预算预留' }}</span>
@@ -18,8 +17,19 @@
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
 import type { Hotel } from '@/types'
-defineProps<{ hotel?: Hotel | null; accommodation?: string; compact?: boolean }>()
+const props = defineProps<{ hotel?: Hotel | null; accommodation?: string; compact?: boolean }>()
+// 只有地图核实过的酒店才展示地址；模型提名和纯占位必须显式说明未核实。
+const stayLocationNote = computed(() => {
+  const hotel = props.hotel
+  if (hotel?.source === 'model_named') return '模型提名，位置未在地图核实，预订前请自行确认具体地址。'
+  if (hotel?.address) return hotel.address
+  if (!hotel || hotel.source === 'budget_placeholder') {
+    return hotel?.name ? '仅按住宿档次预留预算，尚未选定具体酒店。' : '尚未推荐具体酒店，可在行程对话中补充住宿要求。'
+  }
+  return '具体位置请在预订时确认'
+})
 </script>
 
 <style scoped>
@@ -29,6 +39,7 @@ defineProps<{ hotel?: Hotel | null; accommodation?: string; compact?: boolean }>
 .stay-copy{flex:1;min-width:0}.stay-type{font-size:12px;color:#526d79}
 .stay-copy h3{font-family:inherit;font-size:20px;font-weight:600;line-height:1.5;margin:5px 0 7px;overflow-wrap:anywhere;color:#183c50}
 .stay-address{margin:0;color:#607682;font-size:13px;line-height:1.7;overflow-wrap:anywhere}
+.stay-address-muted{color:#8a6a3b}
 .stay-price{display:flex;flex-direction:column;gap:7px;flex:0 1 240px;text-align:right;padding-left:24px;border-left:1px solid #dce7e9}
 .stay-price>span{font-size:12px;color:#526d79}.stay-price strong{font-size:20px;line-height:1.5;font-weight:600;color:#247779;overflow-wrap:anywhere}.stay-price small{font-size:11px;color:#607682}
 .stay-reference.compact{flex-wrap:wrap}.compact .stay-price{flex-basis:100%;text-align:left;padding:16px 0 0;border-left:0;border-top:1px solid #dce7e9}

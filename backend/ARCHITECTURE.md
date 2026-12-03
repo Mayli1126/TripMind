@@ -26,6 +26,7 @@ HTTP 路由 → planning_application_service → job_submission_service → plan
 | graphs                                 | 编排研究、生成、确认、修改和降级        | SQLite 连接管理         |
 | agents/trip_planner_agent              | 研究、提示词、生成和修复能力          | 公网任务准入、数据库事务        |
 | plan_response_parser                   | JSON 清洗、字段归一、模型校验       | 访问地图、生成兜底计划         |
+| place_resolver                         | 地名→地图地点的唯一实现（同名优先、无坐标即未命中） | 候选池合并、攻略提取、跨请求缓存 |
 | fallback_plan_service                  | 明确标记的离线参考模板             | 冒充实时查询结果            |
 | trip_quality_service                   | 完整计划收尾、增量修改收尾、预算和时间线入口  | 保存行程版本              |
 | trip_projection_service                | 历史行程的展示兼容，不回写旧版本        | 实时价格查询、重新生成计划       |
@@ -50,6 +51,24 @@ HTTP 路由 → planning_application_service → job_submission_service → plan
 - 行程追加版本保留“读取基础版本 → 不持写锁完成计算 → BEGIN IMMEDIATE 再比较版本 → 写入”的原有规则。
 - 完整生成使用 `trip_quality_service.finalize`；增量修改使用 `finalize_revision`，只重建受影响日和预算，不做全局景点重排。
 - 历史展示兼容与正式写入收尾不是同一个模式，不应为了减少文件而强行合并。
+
+## 长任务恢复口径
+
+- 普通失败重试的负载带 `recover: true`，Worker 透传给执行层；断点是否存在、能否续，由 `run_planning_graph` 判断：有待执行节点就续跑，只剩"等人回答"的节点就重入该节点再次暂停，两者都没有才新建状态。
+- 内存模式没有 checkpointer，`recover` 自然退化为新任务，不需要额外分支。
+- 被中断的节点会重新执行一次，所以 `interrupt()` 之前不能有非幂等副作用（现状只有确定性构造和只读预算计算）。
+- `recovery_count` 仍只统计"消息被重新认领"，普通退避重试不计入，否则 3 次重试后会误判成"多次异常退出"。
+- `resume_value` 优先于"继续待执行节点"：`RedisSaver 0.2.1` 恢复出的 `task.interrupts` 可能为空，只靠它判断"是否在等待回答"会丢掉用户答案并重新暂停。生产 resume 消息不带 `recover`，但 resume 后失败再重试会命中这条组合。
+- 确认卡片带 `question_id`：提问时生成，随 `waiting_input` 存进任务记录；`resume_job` 在 WATCH 事务内比对，不一致返回 409（旧卡片不生效）。这条不依赖 Checkpointer，RedisSaver 读不到 `task.interrupts` 时仍然有效；老任务或老客户端没有编号时放行。
+- 用 `scripts/check_redis_resume.py` 对真实 Redis Stack 验收断点续跑、嵌套模型还原和过期卡片拒绝（无 Redis 时明确跳过，不进离线套件）。
+
+## 数据可信度与预算口径
+
+- `Hotel.source` 三态：`map_verified`（地图检索并带坐标）/ `model_named`（模型提名，地址与坐标必须为空）/ `budget_placeholder`（只有档次预算）。默认值取最小可信，历史数据按"有 poi_id 且有坐标即已核实"补齐。
+- 骨架阶段的酒店名只是提名，不对账就不填地址；候选对账按归一化名称匹配（精确 → 包含，排除公寓/停车场等业态），对不上就换成行程附近的已核实候选并写提醒。
+- 候选里没有的名字会再回地图按名查一次（只认住宿业态，同名餐馆不算），查到就补真实地址与坐标、标为已核实；同批次同名酒店只查一次。地图核实只解决位置，`amap_average_cost` 不接入——人均消费乘人数会变成双倍房费。
+- `Budget.total` 保持点估计语义不变；`total_low` / `total_high` 描述估算误差带，未知门票只进上限、不进下限和 `total`。
+- 超支判定分两层：`over_budget` 仅在**估算下限**超过上限时为真（触发降级确认）；`budget_tight` 表示下限未超、上限已超（只写提示，不打断用户）。历史快照缺区间字段时回退到 `total`。
 
 ## 缓存规则
 

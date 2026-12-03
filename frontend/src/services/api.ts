@@ -109,10 +109,12 @@ export async function getPlanningJob(jobId: string): Promise<PlanningJobResponse
   return response.data
 }
 
-// 恢复等待用户确认的任务（interrupt）：Worker 从 Checkpointer 断点继续
-export async function resumePlanningJob(jobId: string, resumeValue: string): Promise<PlanningJobResponse> {
+// 恢复等待用户确认的任务（interrupt）：Worker 从 Checkpointer 断点继续。
+// questionId 用来声明"我回答的是哪张卡片"：卡片过期时服务端会拒绝，避免旧选项套到新一轮确认。
+export async function resumePlanningJob(jobId: string, resumeValue: string, questionId?: string): Promise<PlanningJobResponse> {
   const response = await apiClient.post<PlanningJobResponse>(`/api/trip/jobs/${jobId}/resume`, {
-    resume_value: resumeValue
+    resume_value: resumeValue,
+    ...(questionId ? { question_id: questionId } : {})
   })
   return response.data
 }

@@ -4,6 +4,9 @@ from fastapi import APIRouter, HTTPException, Query
 from starlette.concurrency import run_in_threadpool
 from ...models.schemas import POISearchResponse, RouteRequest, RouteResponse, WeatherResponse
 from ...services.amap_service import get_amap_service
+from ...infrastructure.applog import get_logger
+
+logger = get_logger(__name__)
 
 router = APIRouter(prefix="/map", tags=["地图服务"])
 
@@ -44,7 +47,7 @@ async def search_poi(
         )
         
     except Exception as e:
-        print(f"❌ POI搜索失败: {str(e)}")
+        logger.error(f"POI搜索失败: {str(e)}")
         raise HTTPException(
             status_code=500,
             detail=f"POI搜索失败: {str(e)}"
@@ -83,7 +86,7 @@ async def get_weather(
         )
         
     except Exception as e:
-        print(f"❌ 天气查询失败: {str(e)}")
+        logger.error(f"天气查询失败: {str(e)}")
         raise HTTPException(
             status_code=500,
             detail=f"天气查询失败: {str(e)}"
@@ -127,7 +130,7 @@ async def plan_route(request: RouteRequest):
         )
         
     except Exception as e:
-        print(f"❌ 路线规划失败: {str(e)}")
+        logger.error(f"路线规划失败: {str(e)}")
         raise HTTPException(
             status_code=500,
             detail=f"路线规划失败: {str(e)}"

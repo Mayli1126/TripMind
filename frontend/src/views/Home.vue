@@ -802,9 +802,11 @@ onUnmounted(() => {
 // EventSource 连接保持，后续 completed 事件照常收
 const handleResume = async (value: string) => {
   if (!waitingJobId.value || resumingJob.value) return
+  // 清空之前先取这张卡片的编号：服务端据此判断用户答的是不是当前问题
+  const questionId = waitingInput.value?.question_id
   resumingJob.value = true
   try {
-    await resumePlanningJob(waitingJobId.value, value)
+    await resumePlanningJob(waitingJobId.value, value, questionId)
     waitingInput.value = null
     loadingStatus.value = '已收到你的选择，正在继续生成行程…'
     progressEvents.value.push({

@@ -16,6 +16,8 @@ from typing import Any, Callable, Optional
 from uuid import uuid4
 
 from ..config import get_settings
+from ..infrastructure.applog import get_logger
+from .job_store import MemoryJobStore, RedisJobStore, build_job_event
 from .planning_metrics_service import advance_stage, new_metrics, project_metrics
 from ..graphs.planning_graph import run_planning_graph
 from ..models.schemas import (
@@ -25,6 +27,8 @@ from ..models.schemas import (
     TripPlan,
     TripRequest,
 )
+
+logger = get_logger(__name__)
 
 
 def _now() -> datetime:
@@ -160,7 +164,7 @@ class RedisJobRecorder:
         if status in {"completed", "failed", "cancelled"}:
             created = datetime.fromisoformat(state.get("created_at")) if state.get("created_at") else now
             metrics["total_duration_ms"] = _elapsed_ms(created, now)
-            print(f"[planning:{self.job_id}] {status} total={metrics['total_duration_ms']}ms stages={json.dumps(metrics.get('stage_duration_ms', {}))}")
+            logger.info(f"[planning:{self.job_id}] {status} total={metrics['total_duration_ms']}ms stages={json.dumps(metrics.get('stage_duration_ms', {}))}")
             if not agent:
                 duration_ms = metrics["total_duration_ms"]
             diagnostics=json.loads(state.get('diagnostics') or '{}')
@@ -245,21 +249,9 @@ class RedisJobRecorder:
     ) -> None:
         from ..infrastructure import redis_client
 
-        # sequence 由 append_job_event 内部 INCR 原子生成（并行分支安全）
-        event = {
-            "sequence": 0,
-            "progress": progress,
-            "stage": stage,
-            "message": message,
-            "status": status,
-            "timestamp": _now().isoformat(),
-        }
-        if agent:
-            event["agent"] = agent
-        if agent_status:
-            event["agent_status"] = agent_status
-        if duration_ms is not None:
-            event["duration_ms"] = duration_ms
+        # sequence 由 append_job_event 内部 INCR 原子生成（并行分支安全）；
+        # 事件形状统一来自 job_store.build_job_event（债 5），这里只传业务字段。
+        event = build_job_event(progress, stage, message, status, agent, agent_status, duration_ms)
         redis_client.append_job_event(self.job_id, event)
 
     def response(self) -> PlanningJobResponse:
@@ -307,8 +299,12 @@ class PlanningJobService:
         self._stopping = Event()
         self._pending = 0
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="trip-planner")
+        # 内存模式的读取/取消面（债 5）：get/events_since/cancel 不再内联
+        # `if redis_enabled` 双轨，统一委托给 store，选哪个 store 只判一次。
+        self._memory = MemoryJobStore(self)
 
     def _use_redis(self) -> bool:
+        """提交路径的模式判定：Redis 模式下不可用要直接拒绝（503），不降级内存。"""
         if not get_settings().redis_enabled:
             return False
         from ..infrastructure import redis_client
@@ -316,6 +312,17 @@ class PlanningJobService:
             from fastapi import HTTPException
             raise HTTPException(503,'Redis规划队列不可用，请恢复队列后重试')
         return True
+
+    def _redis_store(self) -> Optional[RedisJobStore]:
+        """读取/取消路径的模式判定（债 5）。
+
+        以前 get / events_since / cancel 各写一遍 `if redis_enabled`，改一处
+        容易漏另一条分支；现在三个方法都走"先问 Redis store、拿不到再回退
+        内存"的同一条链，模式判定只出现在这里一次。
+        """
+        if not get_settings().redis_enabled:
+            return None
+        return RedisJobStore()
 
     def create_plan(self, request: TripRequest, job_id: str = '') -> PlanningJobResponse:
         # 所有新规划都由同一个 LangGraph 内核执行。
@@ -372,22 +379,11 @@ class PlanningJobService:
 
     def get_stored_request(self, job_id: str) -> TripRequest:
         """读取创建任务时保存的原始请求（Redis 模式专用，供 resume 使用）。"""
-        from ..infrastructure import redis_client
-
-        state = redis_client.get_job_state(job_id)
-        if not state or not state.get("request"):
-            raise KeyError(job_id)
-        return TripRequest.model_validate_json(state["request"],context={'from_storage':True})
+        return RedisJobStore().stored_request(job_id)
 
     def mark_resumed(self, job_id: str) -> None:
         """用户已提交确认：清除 waiting_input 载荷，任务回到队列等 Worker 恢复。"""
-        from ..infrastructure import redis_client
-
-        redis_client.set_job_state(
-            job_id,
-            waiting_input=None,
-        )
-        RedisJobRecorder(job_id).update(0, "queued", "已收到用户确认，任务重新入队", "queued")
+        RedisJobStore().mark_resumed(job_id)
 
     def _create_job(
         self,
@@ -528,7 +524,7 @@ class PlanningJobService:
                 job["metrics"]["total_duration_ms"] = self._elapsed_ms(
                     job["created_at"], now
                 )
-                print(f"[planning:{job_id}] {status} total={job['metrics']['total_duration_ms']}ms stages={json.dumps(job['metrics'].get('stage_duration_ms', {}))}")
+                logger.info(f"[planning:{job_id}] {status} total={job['metrics']['total_duration_ms']}ms stages={json.dumps(job['metrics'].get('stage_duration_ms', {}))}")
                 if not agent:
                     duration_ms = job["metrics"]["total_duration_ms"]
                 for call in list(job.get('diagnostics',{}).get('active_calls',{}).values()):
@@ -561,20 +557,10 @@ class PlanningJobService:
         agent_status: str | None = None,
         duration_ms: int | None = None,
     ) -> None:
-        event = {
-            "sequence": len(job["events"]),
-            "progress": progress,
-            "stage": stage,
-            "message": message,
-            "status": status,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        }
-        if agent:
-            event["agent"] = agent
-        if agent_status:
-            event["agent_status"] = agent_status
-        if duration_ms is not None:
-            event["duration_ms"] = duration_ms
+        # 事件形状统一来自 job_store.build_job_event（债 5）；
+        # 内存模式的 sequence = 列表长度，天然与索引对齐。
+        event = build_job_event(progress, stage, message, status, agent, agent_status, duration_ms)
+        event["sequence"] = len(job["events"])
         job["events"].append(event)
 
     @staticmethod
@@ -582,47 +568,33 @@ class PlanningJobService:
         return max(0, round((end - start).total_seconds() * 1000))
 
     def get(self, job_id: str) -> PlanningJobResponse:
-        if get_settings().redis_enabled:
-            from ..infrastructure import redis_client
-
-            if redis_client.get_job_state(job_id):
-                return RedisJobRecorder(job_id).response()
-        with self._lock:
-            job = self._jobs.get(job_id)
-            if not job:
-                raise KeyError(job_id)
-            return PlanningJobResponse(
-                job_id=job_id,
-                trace_id=job_id,run_id=job.get('run_id',''),diagnostics=job.get('diagnostics',{}),
-                status=job["status"],
-                progress=job["progress"],
-                stage=job["stage"],
-                message=job["message"],
-                data=job["data"],
-                error=job["error"],
-                agents={
-                    key: AgentExecutionState.model_validate(value)
-                    for key, value in job["agents"].items()
-                },
-                metrics=PlanningMetrics.model_validate(project_metrics(
-                    job["metrics"], job["created_at"], job["updated_at"], job["status"], job["agents"], _now(),
-                )),
-                created_at=job["created_at"].isoformat(),
-                started_at=job["started_at"].isoformat() if job.get("started_at") else None,
-                updated_at=job["updated_at"].isoformat(),
-            )
+        # 读取链（债 5）：Redis store 优先，Hash 不存在（任务记录已过期或
+        # 本进程以内存模式创建）时回退内存 dict。
+        redis_store = self._redis_store()
+        if redis_store is not None:
+            from_store = redis_store.get(job_id)
+            if from_store is not None:
+                return from_store
+        response = self._memory.get(job_id)
+        if response is None:
+            # 契约保持（债 5 重构教训）：store 层用 None 表达"不在本存储"，
+            # 但历史调用方依赖"任务不存在时抛 KeyError"——submit_once 的幂等
+            # 预检靠它走新建分支，HTTP 层靠它映射 404。在门面统一换回异常。
+            raise KeyError(job_id)
+        return response
 
     def events_since(self, job_id: str, sequence: int) -> list[dict[str, Any]]:
-        if get_settings().redis_enabled:
-            from ..infrastructure import redis_client
-
-            if redis_client.get_job_state(job_id):
-                return redis_client.read_job_events(job_id, sequence)
-        with self._lock:
-            job = self._jobs.get(job_id)
-            if not job:
-                raise KeyError(job_id)
-            return [dict(event) for event in job["events"] if event["sequence"] >= sequence]
+        # 与 get 同一条回退链（债 5）。任务不存在时同样保持 KeyError 契约
+        # （SSE 生成器捕获 KeyError 来断开连接）。
+        redis_store = self._redis_store()
+        if redis_store is not None:
+            events = redis_store.events_since(job_id, sequence)
+            if events is not None:
+                return events
+        events = self._memory.events_since(job_id, sequence)
+        if events is None:
+            raise KeyError(job_id)
+        return events
 
     def _cleanup_expired(self) -> None:
         threshold = datetime.now(timezone.utc) - timedelta(hours=1)
@@ -652,26 +624,17 @@ class PlanningJobService:
         task_trace.log(event)
 
     def cancel(self,job_id):
-        if get_settings().redis_enabled:
-            from ..infrastructure import redis_client
-            state=redis_client.get_job_state(job_id)
-            if state:
-                status=state.get('status')
-                if status not in {'completed','failed','cancelled','cancelling'}:
-                    redis_client.transition_job(job_id,{'queued','running','retrying','waiting_input'},
-                        status='cancelling',stage='cancelling',message='正在停止任务执行',waiting_input='',updated_at=_now().isoformat())
-                    if not redis_client._get_client().exists(f'trip:job:{job_id}:lease'):
-                        RedisJobRecorder(job_id).cancel()
-                return RedisJobRecorder(job_id).response()
-        with self._lock:
-            job=self._jobs.get(job_id)
-            if job is None:
-                raise KeyError(job_id)
-            if job['status'] not in {'completed','failed','cancelled'}:
-                job.update(status='cancelled' if job['status']=='queued' else 'cancelling',data=None,
-                           stage='cancelled' if job['status']=='queued' else 'cancelling',message='已请求取消任务')
-                self._append_event(job,job['progress'],job['stage'],job['message'],job['status'])
-        return self.get(job_id)
+        # 取消链（债 5）：与 get/events_since 同一条"Redis 优先、回退内存"，
+        # 任务不存在时保持 KeyError 契约（HTTP 层映射 404）。
+        redis_store = self._redis_store()
+        if redis_store is not None:
+            response = redis_store.cancel(job_id)
+            if response is not None:
+                return response
+        response = self._memory.cancel(job_id)
+        if response is None:
+            raise KeyError(job_id)
+        return response
 
 
 planning_job_service = PlanningJobService()

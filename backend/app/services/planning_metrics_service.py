@@ -3,6 +3,10 @@
 from copy import deepcopy
 from datetime import datetime
 
+from ..infrastructure.applog import get_logger
+
+logger = get_logger(__name__)
+
 _PHASES = {
     "starting": "initializing", "initializing": "initializing",
     "parallel_research": "research", "research_joined": "capacity",
@@ -58,14 +62,14 @@ def advance_stage(metrics, stage, status, now, job_id, *, agent=None):
     if old and metrics.get("stage_started_at"):
         duration = elapsed_ms(metrics["stage_started_at"], now)
         durations[old] = durations.get(old, 0) + duration
-        print(f"[planning:{job_id}] {old} finished {duration}ms")
+        logger.debug(f"[planning:{job_id}] {old} finished {duration}ms")
     metrics["current_stage"] = phase
     metrics["stage_started_at"] = now.isoformat() if phase else None
     metrics["queue_wait_ms"] = durations.get("queued", 0)
     if phase:
         visits = metrics.setdefault("stage_visits", {})
         visits[phase] = visits.get(phase, 0) + 1
-        print(f"[planning:{job_id}] {phase} started (visit {visits[phase]})")
+        logger.debug(f"[planning:{job_id}] {phase} started (visit {visits[phase]})")
 
 
 def project_metrics(metrics, created_at, updated_at, status, agents, now):

@@ -17,7 +17,10 @@ import threading
 from typing import Any, Dict, List, Optional
 
 from ..config import get_settings
+from .applog import get_logger
 from .mcp_runtime import amap_runtime
+
+logger = get_logger(__name__)
 
 
 class MCPToolExecutionError(ValueError):
@@ -217,7 +220,7 @@ class MCPClientManager:
         # 冷启动的 uv 进程会争抢缓存锁，因此按顺序预热。
         for index in range(self._pool_size):
             tools = self.list_tools(session_hint=index + 1)
-            print(f"地图工具已就绪：会话 {index + 1}/{self._pool_size}，{len(tools)} 个工具")
+            logger.info(f"地图工具已就绪：会话 {index + 1}/{self._pool_size}，{len(tools)} 个工具")
 
     def status(self):
         with self._lock:

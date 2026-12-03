@@ -176,6 +176,17 @@ class StageETestCase(unittest.TestCase):
         # 只生成过一次计划
         self.assertEqual(self.planner.generated, ["豪华酒店"])
 
+    def test_each_ask_carries_a_fresh_question_id(self):
+        # 卡片编号是"回答对的是哪张卡片"的唯一凭据，每次提问必须换新的
+        ids = []
+        for job_id in ("ask-a", "ask-b"):
+            with self.assertRaises(PlanningWaitingInput) as ctx:
+                run_planning_graph(_request("豪华酒店"), None, job_id=job_id)
+            question_id = ctx.exception.question.get("question_id")
+            self.assertTrue(question_id, "确认卡片必须带 question_id")
+            ids.append(question_id)
+        self.assertEqual(len(set(ids)), 2)
+
     def test_resume_keep_keeps_over_budget_plan(self):
         with self.assertRaises(PlanningWaitingInput):
             run_planning_graph(_request("豪华酒店"), None, job_id="e2e-job")

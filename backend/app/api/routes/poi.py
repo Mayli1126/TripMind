@@ -6,6 +6,9 @@ from typing import Optional
 from ...services.amap_service import get_amap_service
 from ...services.attraction_image_service import attraction_image_service
 from starlette.concurrency import run_in_threadpool
+from ...infrastructure.applog import get_logger
+
+logger = get_logger(__name__)
 
 router = APIRouter(prefix="/poi", tags=["POI"])
 
@@ -46,7 +49,7 @@ async def get_poi_detail(poi_id: str):
         )
         
     except Exception as e:
-        print(f"❌ 获取POI详情失败: {str(e)}")
+        logger.error(f"获取POI详情失败: {str(e)}")
         raise HTTPException(
             status_code=500,
             detail=f"获取POI详情失败: {str(e)}"
@@ -81,7 +84,7 @@ async def search_poi(keywords: str, city: str = "北京"):
         }
 
     except Exception as e:
-        print(f"❌ 搜索POI失败: {str(e)}")
+        logger.error(f"搜索POI失败: {str(e)}")
         raise HTTPException(
             status_code=500,
             detail=f"搜索POI失败: {str(e)}"
@@ -122,7 +125,7 @@ async def get_attraction_photo(name: str, city: str = ""):
         }
 
     except Exception as e:
-        print(f"❌ 获取景点图片失败: {str(e)}")
+        logger.error(f"获取景点图片失败: {str(e)}")
         raise HTTPException(
             status_code=500,
             detail=f"获取景点图片失败: {str(e)}"

@@ -21,6 +21,9 @@ PatchOperationType = Literal[
     "change_start_time",# 调整出发时间（day_index + start_time）
     "change_pace",      # 调整节奏（day_index + pace）
     "update_transport", # 更新交通（day_index 或 target_stable_id + transport）
+    "change_hotel",     # 更换某天住宿（day_index + replacement_name，需要具体酒店名）
+    "change_budget",    # 调整整体预算上限（budget_amount，作用于请求而非计划）
+    "swap_days",        # 对调两天行程内容（day_index + swap_with_day_index）
 ]
 
 # 修改后需要重新查询的数据：决定 revision 只补哪些 research
@@ -48,6 +51,8 @@ class PatchOperation(BaseModel):
     start_time: Optional[str] = Field(default=None, description="HH:MM")
     pace: Optional[DayPace] = None
     transport: Optional[str] = None
+    budget_amount: Optional[int] = Field(default=None, ge=0, le=1_000_000, description="change_budget 时的预算上限（元）")
+    swap_with_day_index: Optional[int] = Field(default=None, ge=0, description="swap_days 时的对调目标日")
     reason: str = Field(default="", description="该操作的简短原因，用于差异预览展示")
 
     @model_validator(mode="after")
@@ -71,6 +76,12 @@ class PatchOperation(BaseModel):
             raise ValueError("op=change_pace 需要 day_index 与 pace")
         if self.op == "update_transport" and not self.transport:
             raise ValueError("op=update_transport 需要 transport")
+        if self.op == "change_hotel" and (self.day_index is None or not self.replacement_name):
+            raise ValueError("op=change_hotel 需要 day_index 与具体酒店名")
+        if self.op == "change_budget" and self.budget_amount is None:
+            raise ValueError("op=change_budget 需要 budget_amount")
+        if self.op == "swap_days" and (self.day_index is None or self.swap_with_day_index is None):
+            raise ValueError("op=swap_days 需要 day_index 与 swap_with_day_index")
         return self
 
 
@@ -85,7 +96,8 @@ class PlanPatch(BaseModel):
 
     base_version: int = Field(..., ge=1)
     operations: list[PatchOperation] = Field(..., min_length=1)
-    affected_day_indexes: list[Annotated[int, Field(ge=0)]] = Field(..., min_length=1)
+    # 全程级操作（change_budget）不涉及具体日期，允许为空列表
+    affected_day_indexes: list[Annotated[int, Field(ge=0)]] = Field(default_factory=list)
     required_research: list[RequiredResearch] = Field(default_factory=list)
     preserved_stable_ids: list[str] = Field(default_factory=list, description="不允许被触碰的活动 ID（第 1 节完成标准）")
     explanation: str = Field(..., description="面向用户的修改摘要，差异预览的标题")

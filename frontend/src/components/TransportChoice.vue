@@ -15,7 +15,6 @@
           <span v-if="option.route">{{ option.route.distance_km }}公里 · 约{{ option.route.duration_minutes }}分钟</span>
           <span v-else>暂无路线</span>
         </button>
-        <small>按参考时段查询；驾车不含停车时间，骑行不含找车时间。费用以实际出行为准。</small>
       </template>
     </div>
   </div>
@@ -64,5 +63,4 @@ function toggle() {
 .transport-option { display: flex; justify-content: space-between; gap: 10px; width: 100%; padding: 12px 10px; margin: 4px 0; border: 1px solid transparent; background: transparent; border-radius: 8px; cursor: pointer; text-align: left; }
 .transport-option.active { border-color: #315f55; background: #f0f6f3; }
 .transport-option:disabled { color: #8c9294; cursor: default; }
-.transport-options small { display: block; color: #6e7977; margin-top: 10px; line-height: 1.6; }
 </style>

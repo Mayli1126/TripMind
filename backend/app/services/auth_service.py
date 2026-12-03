@@ -8,9 +8,12 @@ import secrets
 import sqlite3
 import time
 
+from ..infrastructure.applog import get_logger
 from ..infrastructure.database import Database, application_database
 
 from ..models.schemas import UserPreferences
+
+logger = get_logger(__name__)
 
 COOKIE_NAME = "tripmind_session"
 SESSION_SECONDS = 14 * 24 * 3600
@@ -192,4 +195,4 @@ if __name__ == "__main__":
         auth_service.create_user(args.username, password, role="admin")
     except sqlite3.IntegrityError:
         parser.error("That username already exists.")
-    print("Administrator created. Existing unowned trips and guides are assigned to this account.")
+    logger.info("Administrator created. Existing unowned trips and guides are assigned to this account.")

@@ -11,8 +11,7 @@
       </li>
     </ul>
     <p v-else class="diff-empty">未提供具体修改明细，请核对修改结果后再确认。</p>
-    <p v-if="plan?.budget" class="diff-explanation">修改后预算参考：¥{{ plan.budget.total }}<span v-if="plan.budget.over_budget">（超出预算上限，请确认是否接受）</span></p>
-    <details v-if="plan?.warnings?.length"><summary>查看时间安排与预算提醒（{{ plan.warnings.length }}）</summary><ul><li v-for="warning in plan.warnings" :key="warning">{{ warning }}</li></ul></details>
+    <p v-if="plan?.budget" class="diff-explanation">修改后预算参考：¥{{ plan.budget.total }}<template v-if="plan.budget.total_high && plan.budget.total_low"><template v-if="plan.budget.total_low < plan.budget.total_high">（估算 ¥{{ plan.budget.total_low }} ~ ¥{{ plan.budget.total_high }}）</template></template><span v-if="plan.budget.over_budget">（超出预算上限，请确认是否接受）</span><span v-else-if="plan.budget.budget_tight">（估算可能触及上限，按实际购票为准）</span></p>
     <p class="diff-hint">确认前不会改动当前行程；未受影响的天保持原样。</p>
   </div>
 </template>
@@ -37,6 +36,10 @@ const ICONS: Record<string, string> = {
   change_start_time: '◐',
   change_pace: '≈',
   update_transport: '🚆',
+  change_hotel: '🏨',
+  change_budget: '💰',
+  swap_days: '⇋',
+  regenerate_day: '✦',
   full_regen: '✦'
 }
 
