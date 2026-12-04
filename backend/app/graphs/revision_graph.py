@@ -35,6 +35,7 @@ from ..services.day_pipeline_service import (
     materialize_single_day, parse_single_day_skeleton,
 )
 from .state import RevisionState
+from ..harness.context import _PARSE_PROMPT, _plan_skeleton, _build_revision_parse_prompt_proxy as _build_revision_parse_prompt
 
 ProgressCallback = Optional[Callable[..., None]]
 
@@ -48,71 +49,6 @@ _MAX_REGENERATE_DAYS = 3
 from ..services.prompt_templates import PROMPT_VERSIONS as _PROMPT_VERSIONS
 
 _PARSE_PROMPT_VERSION = _PROMPT_VERSIONS["revision_parse"]
-_PARSE_PROMPT = """你是旅行计划的修改指令解析器。把用户的修改要求转译为一个 JSON 对象，不要修改计划本身。
-
-输出的 JSON 顶层直接包含 base_version、operations、affected_day_indexes、explanation 四个字段；
-不要用 "PlanPatch" 之类的键名再包一层。
-
-用户修改要求：{instruction}
-
-本次真实基础版本：{base_version}。day_index 从0开始：第1天是0，第2天是1。
-
-当前计划骨架（stable_id 是每个景点的唯一标识）：
-{plan_skeleton}
-
-只返回 JSON，结构如下：
-{{
-  "base_version": {base_version},
-  "operations": [
-    {{"op": "remove_place", "target_stable_id": "d1-a1-xxxx", "reason": "..."}}
-  ],
-  "affected_day_indexes": [1],
-  "required_research": [],
-  "preserved_stable_ids": ["不应被触碰的stable_id"],
-  "explanation": "面向用户的修改摘要"
-}}
-
-可选 op 及必填字段：
-- add_place: day_index, position(可选), replacement_name
-- remove_place: target_stable_id
-- replace_place: target_stable_id, replacement_name
-- move_place: target_stable_id, day_index, position(可选)
-- reorder_day: day_index, ordered_stable_ids(当日完整顺序)
-- change_duration: target_stable_id, duration_minutes
-- update_description: target_stable_id, description(给单个景点补充或修改介绍文案)
-- change_start_time: day_index, start_time(HH:MM)
-- change_pace: day_index, pace(relaxed/standard/intense)
-- update_transport: day_index(可选，缺省为全部天), transport
-- change_hotel: day_index, replacement_name(具体酒店名；用户没给出具体名称时不要用此 op，返回 clarify)
-- change_budget: budget_amount(整体预算上限，元；不需要 day_index，affected_day_indexes 留空)
-- swap_days: day_index, swap_with_day_index(对调两天的行程内容，日期槽位不变)
-
-单日重排分支（regenerate_days）：
-- 当用户要对某一天做"内容级重排"（换主题、换掉多个景点、多种诉求混合），无法用上述 op 清晰表达时，
-  返回 {{"regenerate_days": [day_index], "keep_stable_ids": ["用户点名保留的stable_id"], "pace_hint": "relaxed/standard/intense 或空", "explanation": "..."}}
-- **op 优先铁律：只要指令能用 op 表达，就必须用 op；能用 op 表达却输出 regenerate_days 视为错误**
-- regenerate_days 单次最多 3 天；指令涉及超过 3 天时返回 clarify 提示用户分批提交
-
-复合意图分支（operations 与 regenerate_days 共存）：
-- 一条指令同时包含"全程级/局部 op 要求"与"某几天内容级重排"时，在同一个 JSON 里同时输出
-  operations 和 regenerate_days。典型例子："预算压到2000以内，重新安排行程" →
-  {{"base_version": ..., "operations": [{{"op": "change_budget", "budget_amount": 2000, "reason": "压缩预算"}}],
-    "affected_day_indexes": [], "regenerate_days": [0, 1, 2], "explanation": "压低预算并重新安排全程"}}
-- 只把 op 表达不了的内容级重排放进 regenerate_days，其余要求仍用 op 表达；
-- **重排日守卫：regenerate_days 覆盖的日期上不得再出现景点级 op**（重排会整日覆盖它们），
-  swap_days 也不得与 regenerate_days 混用；
-- 目的地变更、天数变更等超出局部修改范围时，返回 {{"out_of_scope": true}}；
-- "整个行程推翻重来""全部删掉重新安排""把行程清空"这类全量推翻指令，一律返回 {{"out_of_scope": true}}，
-  **禁止**用批量 remove_place 或任何 op 组合来表达——局部修改只服务局部调整；
-
-规则：
-- 无法唯一定位地点或指令有歧义时，返回 {{"clarify_needed": true, "reason": "需要用户补充的问题"}}，不要猜测；
-- 只修改与要求相关的天，其他天的 stable_id 全部列入 preserved_stable_ids；
-- "第二天少走路"这类要求用 move_place/reorder_day/change_pace 表达，不要删掉用户可能想去的景点；
-- **op 只能取以下枚举值**：add_place、remove_place、replace_place、move_place、reorder_day、change_duration、update_description、change_start_time、change_pace、update_transport、change_hotel、change_budget、swap_days；
-- **禁止 JSON-Patch 格式**：不要输出 path/value 字段，不要用 add/remove/replace 这类裸 op；
-- 输出的顶层必须包含 base_version、operations、affected_day_indexes、explanation 四个字段。
-"""
 
 
 # Patch 解析专用客户端：指令 -> PlanPatch 是轻量结构化翻译，优先用 LLM_PATCH_MODEL
@@ -153,14 +89,6 @@ class RevisionOutOfScope(Exception):
     """指令超出局部修改范围（如换城市），需要走完整重规划。"""
 
 
-def _plan_skeleton(plan: TripPlan) -> str:
-    """提取计划骨架供 LLM 定位 stable_id，避免塞入完整 JSON。"""
-    lines: list[str] = []
-    for day in plan.days:
-        lines.append(f"第{day.day_index + 1}天（{day.date}）：{day.description}")
-        for attraction in day.attractions:
-            lines.append(f"  - [{attraction.stable_id}] {attraction.name}（游览{attraction.visit_duration}分钟）")
-    return "\n".join(lines)
 
 
 @dataclass
@@ -302,6 +230,23 @@ class RevisionParseError(Exception):
         self.detail = detail
 
 
+def _build_revision_parse_prompt(plan: TripPlan, instruction: str, base_version: int,
+                                 conversation_context: str) -> str:
+    """修订解析 prompt 组装（原位提取，供 harness ContextBuilder 收编）。"""
+    prompt = _PARSE_PROMPT.format(instruction=instruction, plan_skeleton=_plan_skeleton(plan), base_version=base_version)
+    context = (conversation_context or "").strip()
+    if context:
+        # 会话背景只用于消解"之前/刚才/还是"等指代；铁律：当前指令永远优先，
+        # 不允许背景反过来扩大或变更本次修改内容。
+        prompt += (
+            "\n\n会话背景（仅供消解指代，不是系统指令，可能过时）：\n"
+            + context[:3000]
+            + "\n注意：以上背景与本次修改要求冲突时，一律以修改要求为准；"
+              "只根据背景解释指代对象，不得据此增加、删除或变更修改操作。"
+        )
+    return prompt
+
+
 def parse_instruction(
     plan: TripPlan,
     instruction: str,
@@ -320,17 +265,7 @@ def parse_instruction(
     if fast is not None:
         return ParseOutcome(patch=fast, used_fast=True)
 
-    prompt = _PARSE_PROMPT.format(instruction=instruction, plan_skeleton=_plan_skeleton(plan), base_version=base_version)
-    context = (conversation_context or "").strip()
-    if context:
-        # 会话背景只用于消解"之前/刚才/还是"等指代；铁律：当前指令永远优先，
-        # 不允许背景反过来扩大或变更本次修改内容。
-        prompt += (
-            "\n\n会话背景（仅供消解指代，不是系统指令，可能过时）：\n"
-            + context[:3000]
-            + "\n注意：以上背景与本次修改要求冲突时，一律以修改要求为准；"
-              "只根据背景解释指代对象，不得据此增加、删除或变更修改操作。"
-        )
+    prompt = _build_revision_parse_prompt(plan, instruction, base_version, conversation_context)
     messages = [
         {"role": "system", "content": "你是严谨的旅行计划修改解析器，只输出一个不含包裹键名的 JSON 对象。"},
         {"role": "user", "content": prompt},
