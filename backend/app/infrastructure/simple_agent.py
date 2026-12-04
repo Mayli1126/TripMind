@@ -8,6 +8,8 @@ from __future__ import annotations
 import copy
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from typing import Any, Optional
 
 from jsonschema import validators
@@ -20,6 +22,17 @@ from .task_trace import emit, span
 
 class ToolCallingError(RuntimeError):
     """工具协议无效或工具调用预算耗尽，由上层分支按既有规则降级。"""
+
+
+# 工具级重试建议（阶段三错误契约）：按工具名子串匹配，模型据此自修参数重试。
+# 命中任何一条 → kind=retryable 并附建议；未命中 → 通用建议。
+TOOL_ERROR_HINTS: tuple[tuple[str, str], ...] = (
+    ("text_search", "试试地点全称或常见别名，检索词不要带修饰语"),
+    ("search_poi", "试试地点全称；去掉修饰词或括号内容后重试"),
+    ("weather", "确认城市名为地级市全称，如「威海市」而非「荣成」"),
+    ("around_search", "确认中心点坐标来自已核验地点，半径单位为米"),
+    ("walking", "确认起终点坐标均来自已核验地点，跨城路线不可用步行"),
+)
 
 
 class SimpleAgent:
@@ -87,16 +100,36 @@ class SimpleAgent:
         return list(self._registry())
 
     @staticmethod
-    def _error(code: str, message: str, **fields) -> str:
-        return json.dumps({"ok": False, "error": {"code": code, "message": message, **fields}}, ensure_ascii=False)
+    def _error(code: str, message: str, kind: str = "fatal",
+               suggestion: str | None = None, **fields) -> str:
+        """结构化错误 + 契约分级（阶段三）：kind ∈ retryable/fatal/degraded。
+
+        retryable = 调整参数或换工具后可能成功（附 suggestion）；
+        fatal = 本轮不要重复相同调用；degraded = 有部分结果但标注不完整。
+        """
+        payload = {"ok": False, "error": {"code": code, "kind": kind, "message": message}}
+        if suggestion:
+            payload["error"]["suggestion"] = suggestion
+        payload["error"].update(fields)
+        return json.dumps(payload, ensure_ascii=False)
+
+    @staticmethod
+    def _tool_hint(name: str) -> str | None:
+        for key, hint in TOOL_ERROR_HINTS:
+            if key in name:
+                return hint
+        return None
 
     def _execute(self, call: dict, registry: dict, memo: dict) -> tuple[str, bool]:
         name, raw = call["function"]["name"], call["function"]["arguments"]
         if name not in registry:
             emit("agent_tool", "execute", "rejected", error_type="unknown_tool")
-            return self._error("unknown_tool", "工具未注册或未授权，请使用已提供的工具"), False
+            return self._error("unknown_tool", "工具未注册或未授权，请使用已提供的工具",
+                               kind="retryable",
+                               suggestion="改用本轮工具清单中的其他工具，或基于已有信息作答"), False
         if not isinstance(raw, str) or len(raw) > self.MAX_ARGUMENT_CHARS:
-            return self._error("invalid_arguments", "工具参数必须是长度受限的 JSON 字符串"), False
+            return self._error("invalid_arguments", "工具参数必须是长度受限的 JSON 字符串",
+                               kind="retryable", suggestion="精简参数后重试"), False
         try:
             # 拒绝 NaN 等非标准 JSON 值，不再静默转换字符串、布尔或小数类型。
             def invalid_constant(value):
@@ -115,7 +148,9 @@ class SimpleAgent:
             path = list(exc.absolute_path) if isinstance(exc, ValidationError) else []
             rule = exc.validator if isinstance(exc, ValidationError) else "json"
             emit("agent_tool", "execute", "rejected", error_type="invalid_arguments")
-            return self._error("invalid_arguments", "参数校验失败，请按工具定义修正", path=path, rule=rule), False
+            return self._error("invalid_arguments", "参数校验失败，请按工具定义修正",
+                               kind="retryable", suggestion="按 error.path 与 rule 修正参数后重试",
+                               path=path, rule=rule), False
         key = (name, json.dumps(params, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
         if key in memo:
             # 仅在当前运行内复用只读查询，包括结果未知的失败，避免循环重复请求。
@@ -126,14 +161,24 @@ class SimpleAgent:
             with span("agent_tool", "execute", call_id=call["id"], reason=name):
                 result = registry[name][0].call_expanded(name, params)
                 if result is None or isinstance(result, str) and not result.strip():
-                    raise ToolCallingError("工具未返回有效结果")
+                    raise ToolCallingError("empty_result")
             text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
             value = (json.dumps({"ok": True, "data": text[:self.MAX_RESULT_CHARS],
                                  "truncated": len(text) > self.MAX_RESULT_CHARS}, ensure_ascii=False), True)
+        except ToolCallingError:
+            # 空结果单独成契约：多数情况下换个关键词/全称就能查到，模型可自修。
+            emit("agent_tool", "result", "failed", error_type="empty_result")
+            value = (self._error("empty_result", "工具未返回任何匹配结果",
+                                 kind="retryable",
+                                 suggestion=self._tool_hint(name) or "换个更精确的关键词或地点全称重试"), False)
         except Exception as exc:
             # 不自动重放结果未知的调用，不暴露可能含密钥的异常正文。
             emit("agent_tool", "result", "failed", error_type=type(exc).__name__)
-            value = (self._error("tool_failed", "工具未能返回可靠结果；不能据此声称查询成功或编造事实"), False)
+            timed_out = isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower()
+            value = (self._error("upstream_timeout" if timed_out else "tool_failed",
+                                 "上游服务超时" if timed_out else "工具未能返回可靠结果；不能据此声称查询成功或编造事实",
+                                 kind="fatal",
+                                 suggestion="本轮不要重复相同调用；换用其他工具或基于已有信息作答"), False)
         memo[key] = value
         return value
 
@@ -150,10 +195,13 @@ class SimpleAgent:
                        "不得编造查询结果。没有查询成功时不得声称已核验。")
         messages = [{"role": "system", "content": system}, *copy.deepcopy(self._history),
                     {"role": "user", "content": input_text}]
-        definitions = [entry[1] for entry in registry.values()]
         memo, seen_ids = {}, set()
         successes, total = 0, 0
+        # 阶段三自愈：按工具计连败，连续 3 次失败自动摘出本轮工具清单。
+        fail_streak: dict[str, int] = {}
         for round_index in range(max_tool_iterations + 1):
+            # 每轮重建工具定义：自愈摘除的工具下一轮不再暴露给模型。
+            definitions = [entry[1] for entry in registry.values()]
             if not registry:
                 final = self.llm.invoke(messages, **kwargs)
                 break
@@ -195,10 +243,27 @@ class SimpleAgent:
             if response.reasoning_content is not None:
                 assistant["reasoning_content"] = response.reasoning_content
             messages.append(assistant)
-            for call in calls:
-                content, ok = self._execute(call, registry, memo)
+            # 阶段三并行：同轮多个只读调用并发执行；每个线程携带独立上下文副本，
+            # 保证 contextvar 诊断不因线程而丢失。结果按原顺序配对 tool_call_id。
+            if len(calls) == 1:
+                results = [self._execute(calls[0], registry, memo)]
+            else:
+                contexts = [copy_context() for _ in calls]
+                with ThreadPoolExecutor(max_workers=min(4, len(calls))) as pool:
+                    futures = [pool.submit(ctx.run, self._execute, call, registry, memo)
+                               for ctx, call in zip(contexts, calls)]
+                    results = [future.result() for future in futures]
+            for call, (content, ok) in zip(calls, results):
                 successes += int(ok)
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": content})
+                tool_name = call["function"]["name"]
+                fail_streak[tool_name] = 0 if ok else fail_streak.get(tool_name, 0) + 1
+                if fail_streak[tool_name] >= 3 and tool_name in registry:
+                    registry.pop(tool_name)
+                    emit("agent_tool", "health", "quarantined", tool=tool_name)
+                    messages.append({"role": "system", "content":
+                                     f"工具 {tool_name} 连续失败已临时停用；请改用其余工具，"
+                                     "或基于已获取的信息作答，不要再调用该工具。"})
         else:
             raise ToolCallingError("工具调用未能在限制内完成")
         # 只有完整回答才进入历史；失败或半轮工具调用不会污染后续对话。

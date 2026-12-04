@@ -99,7 +99,10 @@ class FunctionCallingTests(TestCase):
             agent.run("查询")
         self.assertEqual(tool.call_expanded.call_count, 1)
         payload = llm.requests[1][0][-1]["content"]
-        self.assertIn("tool_failed", payload)
+        # 契约分级（阶段三）：TimeoutError → fatal upstream_timeout，附"不要重复调用"建议
+        self.assertIn("upstream_timeout", payload)
+        self.assertIn('"kind": "fatal"', payload)
+        self.assertIn("不要重复相同调用", payload)
         self.assertNotIn("private-key", payload)
 
     def test_duplicate_ids_truncation_and_budget_stop_before_execution(self):
