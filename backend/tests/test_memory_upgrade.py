@@ -30,6 +30,8 @@ class MemoryUpgradeTests(TestCase):
             db.execute("CREATE TABLE preference_memories(id TEXT PRIMARY KEY,user_id TEXT,content TEXT,city TEXT,enabled INTEGER,updated_at INTEGER)")
             db.execute('INSERT INTO preference_memories VALUES(?,?,?,?,?,?)', ('old',self.user['id'],'喜欢散步','',1,1))
         conversation_store.initialize(); conversation_store.initialize()
+        from app.services import memory_store
+        memory_store.initialize()
         row = conversation_store.memories(self.user['id'])[0]
         self.assertEqual(row['category'], 'general')
         self.assertEqual(row['content'], '喜欢散步')

@@ -58,7 +58,7 @@ class BackendModuleTests(TestCase):
         with mock.patch.object(application, "submit_once", side_effect=lambda r, k, p, create: create("job")), \
              mock.patch.object(application, "require_planning_runtime"), \
              mock.patch.object(application, "enforce_planning_quota") as quota, \
-             mock.patch.object(application, "memory_context", return_value="服务端偏好"), \
+             mock.patch.object(application, "layered_context", return_value="服务端偏好"), \
              mock.patch.object(application, "summary_for", return_value=("会话摘要", {})), \
              mock.patch.object(application.planning_job_service, "create_plan", return_value=job) as create:
             self.assertEqual(application.submit_plan(raw, request).job_id, "job")

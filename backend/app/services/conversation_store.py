@@ -42,3 +42,93 @@ def memory_context(user_id, city=''):
     rows = effective_memories(memories(user_id), city)
     rows.sort(key=lambda r: (bool(r['city']), r['updated_at'], r['id']), reverse=True)
     return '\n'.join(render_memory(r) for r in rows[:8])[:1600]
+
+
+_LAYER_LABELS = {"semantic": "画像", "episodic": "经历", "procedural": "倾向"}
+_LAYER_WEIGHTS = {"semantic": 1.2, "episodic": 1.0, "procedural": 0.8}
+_CONTEXT_CAP = 1600
+
+
+def _cjk_bigrams(text):
+    """轻量词元：中文相邻两字（携带组合语义）+ 单字（容错同义换字）+ 英文整词。"""
+    import re
+    terms = set()
+    for word in re.findall(r"[a-zA-Z0-9]+", text):
+        terms.add(word.casefold())
+    clean = "".join(ch for ch in text if "\u4e00" <= ch <= "\u9fff")
+    terms.update(clean)
+    terms.update(a + b for a, b in zip(clean, clean[1:]))
+    return terms
+
+
+def _recall_score(entry, instruction_terms):
+    """BM25-lite：bigram 双倍权重 + unigram 兜底的覆盖率 × 置信度 × 层权重 × 城市加权。
+
+    bigram 捕捉组合语义（"海鲜"），unigram 容忍同义换字（"海滨"↔"海边"共享"海"）。
+    """
+    content_terms = _cjk_bigrams(entry["content"])
+    if not content_terms or not instruction_terms:
+        return 0.0
+    bigrams = {t for t in content_terms if len(t) == 2}
+    unigrams = {t for t in content_terms if len(t) == 1}
+    hits_bi = sum(2 for t in bigrams if t in instruction_terms)
+    hits_uni = sum(1 for t in unigrams if t in instruction_terms)
+    denominator = 2 * len(bigrams) + len(unigrams)
+    coverage = (hits_bi + hits_uni) / denominator if denominator else 0.0
+    if coverage <= 0:
+        return 0.0
+    score = coverage * float(entry.get("confidence", 0.5)) * _LAYER_WEIGHTS.get(entry["layer"], 1.0)
+    if entry.get("city"):
+        score *= 1.3  # 城市专属记忆与本次目的地相关时优先
+    return score
+
+
+def layered_context(user_id, city='', instruction='', embedder=None):
+    """分层记忆组装（阶段四 4c）：显式偏好优先 + 推断记忆关键词召回。
+
+    返回注入 TripRequest.memory_context 的文本；总长 1600 字上限。
+    embedder 为预留的向量召回接口：callable(content)->float 相似度，
+    提供时与关键词得分融合；默认 None 走纯关键词（零新依赖）。
+    """
+    from .preference_memory_service import effective_memories, render_memory
+    from .memory_store import entries as inferred_entries
+
+    explicit = memory_context(user_id, city)
+    parts = [line for line in explicit.split("\n") if line]
+    remaining = _CONTEXT_CAP - len("\n".join(parts))
+    if remaining > 80:
+        instruction_terms = _cjk_bigrams(instruction or "")
+        scored = []
+        try:
+            candidates = inferred_entries(user_id)
+        except Exception:  # 旧库缺 memory_entries 表：只降级到显式偏好，不影响规划
+            candidates = []
+        for entry in candidates:
+            if entry["city"] and city and _norm_city(entry["city"]) != _norm_city(city):
+                continue  # 城市专属记忆与本次目的地无关，不注入
+            keyword_score = _recall_score(entry, instruction_terms)
+            if embedder is not None:
+                # 向量召回模式：关键词与语义相似度五五融合，语义强信号可单独入选
+                score = 0.5 * keyword_score + 0.5 * max(0.0, float(embedder(entry["content"])))
+                if score < 0.3:
+                    continue
+            else:
+                score = keyword_score
+                if score < 0.03:  # 纯关键词模式下的噪声门槛
+                    continue
+            scored.append((score, entry))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        label = _LAYER_LABELS.get
+        lines = []
+        for score, entry in scored[:6]:
+            city_tag = f"（{entry['city']}）" if entry.get("city") else ""
+            lines.append(f"[{label(entry['layer'], '参考')}]{entry['content']}{city_tag}")
+        recall_text = "\n".join(lines)[:remaining]
+        if recall_text:
+            parts.append(recall_text)
+    return "\n".join(parts)[:_CONTEXT_CAP]
+
+
+def _norm_city(city):
+    from .preference_memory_service import normalize_city
+    return normalize_city(city)

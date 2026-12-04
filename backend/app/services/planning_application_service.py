@@ -3,7 +3,7 @@
 from typing import Callable
 
 from ..models.schemas import PlanningJobResponse, TripRequest, TripRevisionRequest
-from .conversation_store import memory_context
+from .conversation_store import layered_context
 from .conversation_summary_service import summary_for
 from .job_submission_service import submit_once
 from .planning_job_service import planning_job_service
@@ -11,12 +11,16 @@ from .quota_service import enforce_planning_quota
 from .runtime_service import require_planning_runtime
 
 
-def _prepare_request(raw_request, request: TripRequest, *, include_summary: bool = False) -> None:
+def _prepare_request(raw_request, request: TripRequest, *, include_summary: bool = False,
+                     instruction: str = "") -> None:
     """只信任服务端账号记忆，不接受客户端伪造的偏好上下文。"""
     owner_id = raw_request.state.user["id"]
     require_planning_runtime()
     enforce_planning_quota(owner_id)
-    request.memory_context = memory_context(owner_id, request.city)
+    # 4c：分层记忆（显式偏好优先 + 推断记忆按本轮指令关键词召回）
+    signal = " ".join(filter(None, [instruction, request.free_text_input,
+                                    *(request.preferences or [])]))
+    request.memory_context = layered_context(owner_id, request.city, signal)
     request.conversation_context = (
         summary_for(owner_id, request.conversation_id, "planner")[0][:4200]
         if include_summary else ""
@@ -51,7 +55,7 @@ def submit_revision(raw_request, request: TripRevisionRequest) -> PlanningJobRes
 
     def create(job_id):
         prepared = request.trip_request.model_copy(deep=True)
-        _prepare_request(raw_request, prepared)
+        _prepare_request(raw_request, prepared, instruction=request.instruction)
         # 修订解析需要会话摘要消解指代（"昨天说的那个"）；服务端生成，不信任客户端。
         prepared.conversation_context = _revision_summary(raw_request, prepared)
         return planning_job_service.create_revision(
@@ -69,7 +73,7 @@ def submit_saved_revision(raw_request, trip_id: str, payload, load_trip: Callabl
     def create(job_id):
         trip = load_trip(trip_id, payload.base_version)
         prepared = trip.request.model_copy(deep=True)
-        _prepare_request(raw_request, prepared)
+        _prepare_request(raw_request, prepared, instruction=payload.instruction)
         prepared.conversation_context = _revision_summary(raw_request, prepared)
         return planning_job_service.create_revision(
             prepared, trip.plan, payload.instruction,
