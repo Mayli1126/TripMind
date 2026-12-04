@@ -11,7 +11,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && mkdir -p /app/backend/data /opt/uv-cache \
     && chown -R app:app /app /opt/uv-cache
 COPY --chown=app:app backend/app ./app
-COPY --chown=app:app backend/scripts ./scripts
+# scripts/ 为开发/演示脚本，运行时不依赖；干净 checkout 也能构建。
 COPY --chown=app:app backend/mcp-overrides.txt ./mcp-overrides.txt
 USER app
 EXPOSE 8000

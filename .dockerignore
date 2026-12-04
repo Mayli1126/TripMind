@@ -4,8 +4,6 @@
 backend/*
 !backend/app/
 !backend/app/**
-!backend/scripts/
-!backend/scripts/**
 !backend/requirements.txt
 !backend/mcp-overrides.txt
 !backend/Dockerfile
