@@ -1,5 +1,6 @@
 """数据模型定义"""
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Literal, Optional, Union
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -684,6 +685,22 @@ class TripVersionSummary(BaseModel):
     version: int
     change_note: str
     created_at: str
+
+
+@dataclass
+class DayCapacity:
+    """单日容量（8.2 节容量模型输出）。
+
+    4c 收官从 day_pipeline_service 迁入 models：被 harness 与管线共用，
+    属于数据契约而非服务内部实现。
+    """
+
+    date: str
+    day_index: int
+    available_minutes: int
+    suggested_count_min: int
+    suggested_count_max: int
+    note: str = ""
 
 
 class SavedTripSummary(BaseModel):

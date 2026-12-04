@@ -24,14 +24,23 @@ class ToolCallingError(RuntimeError):
     """工具协议无效或工具调用预算耗尽，由上层分支按既有规则降级。"""
 
 
-# 工具级重试建议（阶段三错误契约）：按工具名子串匹配，模型据此自修参数重试。
-# 命中任何一条 → kind=retryable 并附建议；未命中 → 通用建议。
+# 工具级重试建议（阶段三错误契约，4c 收官扩充）：按工具名子串匹配，
+# 模型据此自修参数重试。命中任何一条 → kind=retryable 并附建议。
 TOOL_ERROR_HINTS: tuple[tuple[str, str], ...] = (
     ("text_search", "试试地点全称或常见别名，检索词不要带修饰语"),
     ("search_poi", "试试地点全称；去掉修饰词或括号内容后重试"),
+    ("search_detail", "详情查询需要准确的 POI ID；先用 text_search 查到 ID 再查详情"),
     ("weather", "确认城市名为地级市全称，如「威海市」而非「荣成」"),
     ("around_search", "确认中心点坐标来自已核验地点，半径单位为米"),
+    ("geo", "地址转坐标需要尽量完整的地址（城市+区域+街道）；地标名直接用 text_search"),
+    ("regeo", "坐标转地址需要 amap 坐标系（GCJ-02）的经纬度，不要传 GPS 原始坐标"),
+    ("ip_location", "IP 定位精度只到城市级，具体位置请改用 geo 或 text_search"),
+    ("distance", "测距需要两个 amap 坐标；跨城距离建议 type 用 1（驾车）"),
+    ("bicycling", "骑行路线适合 10km 以内；长距离改用 driving 或 transit"),
     ("walking", "确认起终点坐标均来自已核验地点，跨城路线不可用步行"),
+    ("driving", "注意起点终点顺序（from→to）；跨城长途驾车仅估算，不够准"),
+    ("transit_integrated", "公交换乘仅支持同城；跨城先查高铁/机票再查市内接驳"),
+    ("convert", "坐标系转换仅支持 GPS(WGS-84) 与 amap(GCJ-02) 互转"),
 )
 
 

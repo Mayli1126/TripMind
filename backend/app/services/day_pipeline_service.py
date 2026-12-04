@@ -52,16 +52,9 @@ class DayPipelineError(Exception):
     """日编排管线失败（骨架解析/物化匹配率过低等），调用方回退旧路径。"""
 
 
-@dataclass
-class DayCapacity:
-    """单日容量（8.2 节容量模型输出）。"""
-
-    date: str
-    day_index: int
-    available_minutes: int
-    suggested_count_min: int
-    suggested_count_max: int
-    note: str = ""
+# DayCapacity 已迁入 models/schemas（数据契约归位）；此处 re-export 保持
+# 既有 `from .day_pipeline_service import DayCapacity` 用法兼容。
+from ..models.schemas import DayCapacity
 
 
 @dataclass

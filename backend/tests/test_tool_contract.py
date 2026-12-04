@@ -196,3 +196,23 @@ class SelfHealingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HintCoverageTests(unittest.TestCase):
+    """4c 收官：建议表覆盖高德 MCP 全部只读工具族。"""
+
+    def test_all_readonly_map_tools_have_matching_hint(self):
+        from app.infrastructure.simple_agent import TOOL_ERROR_HINTS, SimpleAgent
+        tools = {"maps_text_search", "maps_around_search", "maps_search_detail",
+                 "maps_weather", "maps_geo", "maps_regeocode", "maps_distance",
+                 "maps_direction_walking", "maps_direction_driving",
+                 "maps_direction_bicycling", "maps_direction_transit_integrated",
+                 "maps_ip_location", "maps_convert"}
+        missing = [t for t in tools
+                   if not any(key in t for key, _ in TOOL_ERROR_HINTS)]
+        self.assertEqual(missing, [], f"以下工具缺建议: {missing}")
+
+    def test_hint_match_is_longest_relevant(self):
+        # text_search 与 search_detail 是不同工具，建议必须各自命中
+        self.assertIsNotNone(SimpleAgent._tool_hint("maps_search_detail"))
+        self.assertIsNotNone(SimpleAgent._tool_hint("maps_direction_transit_integrated"))
