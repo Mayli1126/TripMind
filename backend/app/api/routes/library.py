@@ -20,6 +20,7 @@ from ...services.trip_assistant_service import answer_trip
 from ...services.planning_application_service import submit_saved_revision
 from ...services.quota_service import enforce_planning_quota
 from ...models.patch import ManualRevisionRequest
+from ...models.schemas import TripFeedbackRequest
 from ...models.schemas import TripPlan
 
 router = APIRouter(prefix="/library", tags=["个人行程库"])
@@ -161,6 +162,42 @@ def save_preferences(preferences: UserPreferences, request: Request):
         return auth_service.save_preferences(current_user(request)["id"], preferences)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/trips/{trip_id}/commit", response_model=SavedTripDetail)
+def commit_trip(trip_id: str, request: Request):
+    """用户拍板「这趟定下来了」→ 触发语义蒸馏（后台 best-effort，不阻塞响应）。"""
+    from ...services import memory_distill_service
+    try:
+        detail = trip_store_service.commit_trip(trip_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="行程不存在") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    memory_distill_service.schedule_distill(
+        memory_distill_service.distill_semantic,
+        current_user(request)["id"], detail.request, detail.plan)
+    return detail
+
+
+@router.post("/trips/{trip_id}/feedback", response_model=SavedTripDetail)
+def trip_feedback(trip_id: str, payload: TripFeedbackRequest, request: Request):
+    """成行回访：用户拍板「去了/没去」→ 去了则触发情景蒸馏（后台 best-effort）。"""
+    from ...services import memory_distill_service, memory_store
+    try:
+        detail = trip_store_service.trip_feedback(trip_id, payload.went, payload.note)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="行程不存在") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if payload.went:
+        visited = [item.item_key for item in trip_store_service.get_progress(trip_id).items
+                   if item.completed]
+        memory_distill_service.schedule_distill(
+            memory_distill_service.distill_episodic,
+            current_user(request)["id"], detail.request, detail.plan,
+            visited, payload.note)
+    return detail
 
 
 @router.get("/trips/{trip_id}/progress", response_model=TripProgressResponse)

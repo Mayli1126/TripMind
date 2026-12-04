@@ -1,0 +1,193 @@
+"""记忆蒸馏服务：从用户拍板的事件中抽取分层长期记忆（best-effort，失败静默）。
+
+事件源（铁律：没有用户拍板就没有蒸馏）：
+- 拍板落地（commit）→ 语义蒸馏：拍板前的规划与修订语言是可靠偏好证据
+- 成行回访（feedback: went=True）→ 情景蒸馏：用户亲口确认"去过"，绝不虚构经历
+
+写入经 memory_store.add_entry（去重/上限/淘汰兜底）；与显式偏好冲突的内容
+被双层过滤：prompt 明令 + 代码归一化匹配。任何失败只记日志，不阻断主链路。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import threading
+import time
+import unicodedata
+
+from ..infrastructure.llm_client import LLMClient
+from . import memory_store
+from .conversation_store import memories as explicit_memories
+from .preference_memory_service import normalize as normalize_text
+
+logger = logging.getLogger("tripmind.memory_distill")
+
+MAX_ENTRIES_PER_DISTILL = 5
+MAX_EPISODIC_AGE_DAYS = 90
+
+_llm: LLMClient | None = None
+_llm_failed = False
+_llm_lock = threading.Lock()
+
+
+def _get_distill_llm() -> LLMClient | None:
+    """惰性单例；未配置 API Key 时返回 None 并永久标记失败（蒸馏静默停用）。"""
+    global _llm, _llm_failed
+    if _llm is None and not _llm_failed:
+        with _llm_lock:
+            if _llm is None and not _llm_failed:
+                try:
+                    candidate = LLMClient(temperature=0.2, max_tokens=1200)
+                except Exception as exc:
+                    logger.info("记忆蒸馏不可用（LLM 初始化失败）：%s", type(exc).__name__)
+                    _llm_failed = True
+                else:
+                    if not candidate.api_key:
+                        logger.info("记忆蒸馏不可用（未配置 LLM_API_KEY）")
+                        _llm_failed = True
+                    else:
+                        _llm = candidate
+    return _llm
+
+
+def _explicit_contents(user_id: str) -> list[str]:
+    return [row["content"] for row in explicit_memories(user_id)]
+
+
+def _conflicts_with_explicit(content: str, explicit: list[str]) -> bool:
+    """代码层冲突过滤：归一化后与任一显式偏好相同或互为包含 → 视为冲突丢弃。"""
+    normalized = normalize_text(content)
+    if not normalized:
+        return True
+    for pref in explicit:
+        pref_norm = normalize_text(pref)
+        if not pref_norm:
+            continue
+        if normalized == pref_norm or normalized in pref_norm or pref_norm in normalized:
+            return True
+    return False
+
+
+def _parse_entries(raw: str, allowed_layers: tuple[str, ...]) -> list[dict]:
+    """解析模型输出：宽松提取 JSON 数组，逐条校验钳制；畸形输入返回空表。"""
+    match = re.search(r"\[.*\]", raw, re.DOTALL)
+    if not match:
+        return []
+    try:
+        items = json.loads(match.group(0))
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(items, list):
+        return []
+    parsed = []
+    for item in items[:MAX_ENTRIES_PER_DISTILL]:
+        if not isinstance(item, dict):
+            continue
+        layer = item.get("layer")
+        content = str(item.get("content") or "").strip()
+        if layer not in allowed_layers or not content:
+            continue
+        try:
+            confidence = min(1.0, max(0.0, float(item.get("confidence", 0.5))))
+        except (TypeError, ValueError):
+            confidence = 0.5
+        parsed.append({"layer": layer, "content": content[:200],
+                       "confidence": confidence,
+                       "city": str(item.get("city") or "").strip()[:50]})
+    return parsed
+
+
+def _semantic_material(request, plan) -> dict:
+    """语义蒸馏的资料：拍板前的需求表达 + 成行计划摘要（不含逐时刻安排）。"""
+    return {
+        "city": plan.city,
+        "dates": f"{plan.start_date} ~ {plan.end_date}",
+        "user_stated": request.free_text_input or "",
+        "preferences_selected": request.preferences or [],
+        "pace": request.pace,
+        "budget_limit": request.budget_limit,
+        "accommodation": request.accommodation,
+        "plan_themes": [d.theme or d.description for d in plan.days],
+    }
+
+
+def _episodic_material(request, plan, visited_items: list[str], feedback_note: str) -> dict:
+    """情景蒸馏的资料：确认成行的行程事实（打卡条目 = 用户实地到访的地点）。"""
+    return {
+        "city": plan.city,
+        "dates": f"{plan.start_date} ~ {plan.end_date}",
+        "trip_themes": [d.theme or d.description for d in plan.days],
+        "visited_places": visited_items[:30],
+        "user_feedback_note": feedback_note or "",
+        "user_stated": request.free_text_input or "",
+    }
+
+
+def _run_distill(user_id: str, material: dict, explicit: list[str], layer_hint: str,
+                 *, trip_id: str | None = None, expire_days: int | None = None) -> list[dict]:
+    """共同执行体：组装 → 调用 → 解析 → 冲突过滤 → 落库。"""
+    llm = _get_distill_llm()
+    if llm is None:
+        return []
+    from ..harness.context import ContextBuilder
+    messages = ContextBuilder().build_memory_distill_messages(material, explicit, layer_hint)
+    raw = llm.invoke(messages, max_tokens=1200)
+    entries = _parse_entries(raw, allowed_layers=(layer_hint,))
+    written = []
+    for entry in entries:
+        if _conflicts_with_explicit(entry["content"], explicit):
+            continue
+        expires_at = (int(time.time()) + expire_days * 86400) if expire_days else None
+        written.append(memory_store.add_entry(
+            user_id, entry["layer"], entry["content"],
+            confidence=entry["confidence"], city=entry["city"] or material.get("city", ""),
+            trip_id=trip_id, expires_at=expires_at))
+    return written
+
+
+def distill_semantic(user_id: str, request, plan, *, llm=None) -> list[dict]:
+    """拍板落地事件：从需求表达与计划主题抽语义记忆。llm 参数供测试注入。"""
+    explicit = _explicit_contents(user_id)
+    material = _semantic_material(request, plan)
+    return _run(user_id, material, explicit, "semantic", llm=llm)
+
+
+def distill_episodic(user_id: str, request, plan, visited_items: list[str],
+                     feedback_note: str = "", *, trip_id: str | None = None,
+                     llm=None) -> list[dict]:
+    """成行回访事件：从确认成行的行程事实抽情景记忆，带 trip 指针与 90 天时效。"""
+    explicit = _explicit_contents(user_id)
+    material = _episodic_material(request, plan, visited_items, feedback_note)
+    return _run(user_id, material, explicit, "episodic", llm=llm,
+                trip_id=trip_id, expire_days=MAX_EPISODIC_AGE_DAYS)
+
+
+def _run(user_id: str, material: dict, explicit: list[str], layer_hint: str,
+         *, llm=None, trip_id: str | None = None, expire_days: int | None = None) -> list[dict]:
+    if llm is not None:  # 测试注入
+        global _llm
+        saved, _llm = _llm, llm
+        try:
+            return _run_distill(user_id, material, explicit, layer_hint,
+                                trip_id=trip_id, expire_days=expire_days)
+        finally:
+            _llm = saved
+    if _get_distill_llm() is None:
+        return []  # LLM 未配置：静默跳过
+    try:
+        return _run_distill(user_id, material, explicit, layer_hint,
+                            trip_id=trip_id, expire_days=expire_days)
+    except Exception:
+        logger.exception("记忆蒸馏失败（已静默）")
+        return []
+
+
+def schedule_distill(func, *args) -> None:
+    """后台 daemon 线程执行蒸馏；绝不阻塞、绝不抛出。"""
+    def _worker():
+        try:
+            func(*args)
+        except Exception:
+            logger.exception("后台记忆蒸馏失败（已静默）")
+    threading.Thread(target=_worker, daemon=True, name="memory-distill").start()

@@ -348,6 +348,45 @@ def describe(task: str, *, payload_keys: tuple[str, ...] = (),
     )
 
 
+
+# ---- 4b 记忆蒸馏模板：从用户拍板的事件中抽取分层长期记忆 ----
+
+MEMORY_DISTILL_PROMPT = """你是旅行记忆蒸馏器。从下面的行程资料中抽取值得长期记住的信息，输出 JSON 数组，不输出解释。
+
+抽取规则：
+1. layer 只能是 {layer_hint}，每条 content 不超过 60 字，最多 5 条。
+2. 只记录稳定、可复用或用户明确表达的信息；一次性的操作细节（具体几点的安排）不要记。
+3. 显式偏好清单（见下）是用户亲手写下的决定，与之矛盾或重复的条目一律不要输出。
+4. 没有值得记的就输出空数组 []。
+5. confidence 为 0-1 的置信度；city 为记忆适用的城市（全局则留空字符串）。
+
+显式偏好清单（用户亲手写下的决定，最高优先级）：
+{explicit_block}
+
+行程资料：
+{material_block}
+
+输出格式示例：
+[{{"layer": "{layer_hint}", "content": "偏爱海滨路线", "confidence": 0.7, "city": ""}}]
+"""
+
+
+def build_memory_distill_messages(material: dict, explicit_prefs: list[str],
+                                  layer_hint: str) -> list[dict]:
+    """记忆蒸馏 prompt 组装（4b）：显式偏好列表 + 行程资料 → messages。
+
+    material 由调用方构建（语义蒸馏=请求+计划摘要；情景蒸馏=请求+计划+打卡+回访备注），
+    本函数只负责摆盘：模板填充 + 显式偏好块渲染，不做内容决策。
+    """
+    import json as _json
+    explicit_block = "\n".join(f"- {p}" for p in explicit_prefs) if explicit_prefs else "（无）"
+    material_block = _json.dumps(material, ensure_ascii=False, indent=1)
+    prompt = MEMORY_DISTILL_PROMPT.format(
+        layer_hint=layer_hint, explicit_block=explicit_block, material_block=material_block)
+    return [{"role": "system", "content": "你只输出 JSON 数组，不输出其他文字。"},
+            {"role": "user", "content": prompt}]
+
+
 class ContextBuilder:
     """五件套之一的统一入口：方法即组装点，输入输出与旧函数完全一致。"""
 
@@ -356,4 +395,5 @@ class ContextBuilder:
     build_revision_parse = staticmethod(_build_revision_parse_prompt_proxy)
     build_repair_instruction = staticmethod(build_repair_instruction)
     build_planner_messages = staticmethod(build_planner_messages)
+    build_memory_distill_messages = staticmethod(build_memory_distill_messages)
     describe = staticmethod(describe)

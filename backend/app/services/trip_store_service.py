@@ -85,6 +85,12 @@ class TripStoreService:
             columns = {r['name'] for r in connection.execute('PRAGMA table_info(trip_progress)')}
             if 'revision' not in columns:
                 connection.execute("ALTER TABLE trip_progress ADD COLUMN revision TEXT NOT NULL DEFAULT ''")
+            # 阶段四 4b：行程生命周期状态（拍板落地→成行回访），记忆蒸馏的事件源
+            trip_columns = {r['name'] for r in connection.execute('PRAGMA table_info(trips)')}
+            if 'trip_status' not in trip_columns:
+                connection.execute("ALTER TABLE trips ADD COLUMN trip_status TEXT NOT NULL DEFAULT 'planned'")
+            if 'feedback_note' not in trip_columns:
+                connection.execute("ALTER TABLE trips ADD COLUMN feedback_note TEXT NOT NULL DEFAULT ''")
 
     @staticmethod
     def _now() -> str:
@@ -96,7 +102,8 @@ class TripStoreService:
         title = (payload.title or f"{payload.plan.city} · {payload.plan.start_date}").strip()
         with self._lock, self._connection() as connection:
             connection.execute(
-                "INSERT INTO trips VALUES (?, ?, ?, 1, ?, ?)",
+                "INSERT INTO trips (id, title, request_json, current_version, created_at, updated_at, trip_status) "
+                "VALUES (?, ?, ?, 1, ?, ?, 'planned')",
                 (trip_id, title, payload.request.model_dump_json(), now, now),
             )
             connection.execute(
@@ -274,6 +281,41 @@ class TripStoreService:
             ],
         )
 
+    def commit_trip(self, trip_id: str) -> SavedTripDetail:
+        """用户拍板「这趟定下来了」：planned → committed。
+
+        commit 是语义蒸馏的事件源（拍板前的规划与修订语言是可靠偏好证据）。
+        cancelled 行程不允许重新 commit。
+        """
+        with self._lock, self._connection() as connection:
+            row = connection.execute("SELECT trip_status FROM trips WHERE id=?", (trip_id,)).fetchone()
+            if row is None:
+                raise KeyError(trip_id)
+            if row["trip_status"] == "cancelled":
+                raise ValueError("行程已标记取消，不能重新落地")
+            connection.execute(
+                "UPDATE trips SET trip_status='committed', updated_at=? WHERE id=? "
+                "AND trip_status='planned'", (self._now(), trip_id))
+        return self.get_trip(trip_id)
+
+    def trip_feedback(self, trip_id: str, went: bool, note: str = "") -> SavedTripDetail:
+        """成行回访：用户拍板「去了/没去」。去了 → completed（情景蒸馏事件源）。
+
+        没去 → cancelled，情景记忆不蒸馏（宁可漏记不可虚记）。
+        """
+        note = (note or "").strip()[:200]
+        with self._lock, self._connection() as connection:
+            row = connection.execute("SELECT trip_status FROM trips WHERE id=?", (trip_id,)).fetchone()
+            if row is None:
+                raise KeyError(trip_id)
+            if row["trip_status"] == "cancelled":
+                raise ValueError("行程已标记取消")
+            new_status = "completed" if went else "cancelled"
+            connection.execute(
+                "UPDATE trips SET trip_status=?, feedback_note=?, updated_at=? WHERE id=?",
+                (new_status, note, self._now(), trip_id))
+        return self.get_trip(trip_id)
+
     def set_progress(self, trip_id: str, item_key: str, completed: bool,
                      expected_revision: str | None = None, base_version: int | None = None) -> TripProgressResponse:
         if not item_key or len(item_key) > 200:
@@ -319,6 +361,7 @@ class TripStoreService:
             estimated_budget=plan.budget.total if plan.budget else None,
             data_quality=plan.data_quality, current_version=row["current_version"],
             cover_image_url=cover,
+            trip_status=row["trip_status"] if "trip_status" in row.keys() else "planned",
             created_at=row["created_at"], updated_at=row["updated_at"],
         )
 

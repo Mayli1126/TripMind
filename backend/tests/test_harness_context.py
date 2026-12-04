@@ -61,6 +61,19 @@ class GoldenEquivalenceTests(unittest.TestCase):
         self.assertEqual(messages, GOLDENS["planner_messages_plain"])
 
 
+class MemoryDistillGoldenTests(unittest.TestCase):
+    """4b 蒸馏 prompt 金样：显式偏好块与资料块渲染逐字节一致。"""
+
+    def test_with_explicit_prefs(self):
+        messages = BUILDER.build_memory_distill_messages(
+            {"city": "威海", "user_stated": "想看海和吃海鲜"}, ["不吃辣", "节奏适中"], "semantic")
+        self.assertEqual(messages, GOLDENS["memory_distill_with_explicit"])
+
+    def test_plain(self):
+        messages = BUILDER.build_memory_distill_messages({"city": "威海"}, [], "episodic")
+        self.assertEqual(messages, GOLDENS["memory_distill_plain"])
+
+
 class SummaryIronRuleTests(unittest.TestCase):
     """摘要注入铁律：背景只消解指代，不得扩大修改范围。"""
 

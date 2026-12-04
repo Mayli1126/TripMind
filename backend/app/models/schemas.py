@@ -696,6 +696,8 @@ class SavedTripSummary(BaseModel):
     estimated_budget: Optional[int] = None
     data_quality: str
     current_version: int
+    # 行程生命周期：planned(已存库) → committed(拍板落地) → completed/cancelled(成行回访)
+    trip_status: str = "planned"
     # 行程封面：第一个带图片的景点图（列表页卡片封面用，无图时前端用城市色兜底）
     cover_image_url: Optional[str] = None
     created_at: str
@@ -706,6 +708,13 @@ class SavedTripDetail(SavedTripSummary):
     request: TripRequest
     plan: TripPlan
     versions: List[TripVersionSummary] = Field(default_factory=list)
+
+
+class TripFeedbackRequest(BaseModel):
+    """成行回访：用户拍板这趟是否真的出行（情景蒸馏的事件源）。"""
+
+    went: bool
+    note: str = Field(default="", max_length=200)
 
 
 class UserPreferences(BaseModel):
