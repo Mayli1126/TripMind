@@ -47,6 +47,8 @@
         </a-dropdown>
       </div>
     </nav>
+    <!-- 行程生命周期卡（4b）：拍板与成行回访 -->
+    <TripLifecycleCard v-if="savedTrip" :trip="savedTrip" @changed="onLifecycleChanged" />
 
     <!-- 诊断警告保留在后端数据中，结果页只展示游玩内容。 -->
     <div v-if="tripPlan" class="content-wrapper">
@@ -481,6 +483,7 @@ import CoverflowGallery from '@/components/CoverflowGallery.vue'
 import ResultIcon from '@/components/ResultIcon.vue'
 import PlacePicker from '@/components/PlacePicker.vue'
 import type { PlaceResult } from '@/components/PlacePicker.vue'
+import TripLifecycleCard from '@/components/TripLifecycleCard.vue'
 import TripAssistant from './TripAssistant.vue'
 import StayReference from '@/components/StayReference.vue'
 import type { CoverflowItem } from '@/components/CoverflowGallery.vue'
@@ -510,6 +513,10 @@ const revisionHistory = ref<string[]>([])
 const pendingRevision = ref<{ plan: TripPlan; instruction: string; explanation: string; baseVersion?: number; source?: 'manual' | 'ai' } | null>(null)
 const diffOpen = ref(false)
 const savedTrip = ref<SavedTripDetail | null>(null)
+// 生命周期卡拍板后刷新详情（trip_status 变化 + 服务端已触发蒸馏）
+const onLifecycleChanged = async (detail: SavedTripDetail) => {
+  savedTrip.value = detail
+}
 const refreshingAdvisories = ref(false)
 async function refreshAdvisories() {
   if (!savedTrip.value || refreshingAdvisories.value) return

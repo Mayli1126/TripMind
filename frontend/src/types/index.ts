@@ -363,6 +363,8 @@ export interface TripVersionSummary {
 export interface SavedTripSummary {
   id: string
   title: string
+  // 行程生命周期：planned(已存库) → committed(拍板落地) → completed/cancelled(成行回访)
+  trip_status?: string
   city: string
   start_date: string
   end_date: string
@@ -374,6 +376,27 @@ export interface SavedTripSummary {
   updated_at: string
   // 行程封面图（首个带图景点的图片，无图时前端用城市色兜底）
   cover_image_url?: string | null
+}
+
+// 分层长期记忆（4c 透明度 API）：推断记忆带来源与证据，用户可见可清除
+export interface MemoryLayerEntry {
+  id: string
+  layer: 'semantic' | 'episodic' | 'procedural'
+  content: string
+  source: string
+  confidence: number
+  city: string
+  trip_id: string | null
+  evidence: string
+  created_at: number
+  updated_at: number
+  expires_at: number | null
+}
+
+export interface MemoryLayersResponse {
+  semantic: MemoryLayerEntry[]
+  episodic: MemoryLayerEntry[]
+  procedural: MemoryLayerEntry[]
 }
 
 export interface SavedTripDetail extends SavedTripSummary {

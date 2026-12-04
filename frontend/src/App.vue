@@ -13,6 +13,7 @@
         <router-link to="/trips">我的行程</router-link>
         <router-link to="/conversations">历史对话</router-link>
         <router-link to="/memories">旅行偏好</router-link>
+        <router-link to="/memories/layers">我的记忆</router-link>
         <a href="/#planner">开始规划</a>
       </nav>
 

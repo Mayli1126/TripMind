@@ -11,6 +11,7 @@ import type {
   TripRevisionRequest,
   SavedTripDetail,
   SavedTripSummary,
+  MemoryLayersResponse,
   UserPreferences,
   TripProgressResponse,
   WaitingInputPayload
@@ -286,6 +287,27 @@ export async function createSavedTrip(request: TripFormData, plan: TripPlan): Pr
 export async function listSavedTrips(): Promise<SavedTripSummary[]> {
   const response = await apiClient.get<SavedTripSummary[]>('/api/library/trips')
   return response.data
+}
+
+// 行程生命周期（4b）：拍板落地 / 成行回访。蒸馏在服务端后台触发，前端只管拍板。
+export async function commitSavedTrip(tripId: string): Promise<SavedTripDetail> {
+  const response = await apiClient.post<SavedTripDetail>(`/api/library/trips/${tripId}/commit`)
+  return response.data
+}
+
+export async function tripFeedback(tripId: string, went: boolean, note = ''): Promise<SavedTripDetail> {
+  const response = await apiClient.post<SavedTripDetail>(`/api/library/trips/${tripId}/feedback`, { went, note })
+  return response.data
+}
+
+// 分层长期记忆（4c 透明度 API）
+export async function listMemoryLayers(): Promise<MemoryLayersResponse> {
+  const response = await apiClient.get<MemoryLayersResponse>('/api/library/memories/layers')
+  return response.data
+}
+
+export async function deleteMemoryLayer(entryId: string): Promise<void> {
+  await apiClient.delete(`/api/library/memories/layers/${entryId}`)
 }
 
 export async function getSavedTrip(tripId: string): Promise<SavedTripDetail> {

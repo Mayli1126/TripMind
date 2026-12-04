@@ -32,6 +32,11 @@ const router = createRouter({
       component: () => import('./views/MyTrips.vue')
     },
     {
+      path: '/memories/layers',
+      name: 'MemoryLayers',
+      component: () => import('./views/MemoryLayers.vue')
+    },
+    {
       path: '/trips/:id',
       name: 'SavedTrip',
       component: () => import('./views/Result.vue')
