@@ -94,7 +94,8 @@ def _parse_entries(raw: str, allowed_layers: tuple[str, ...]) -> list[dict]:
             confidence = 0.5
         parsed.append({"layer": layer, "content": content[:200],
                        "confidence": confidence,
-                       "city": str(item.get("city") or "").strip()[:50]})
+                       "city": str(item.get("city") or "").strip()[:50],
+                       "evidence": str(item.get("evidence") or "").strip()[:80]})
     return parsed
 
 
@@ -142,7 +143,7 @@ def _run_distill(user_id: str, material: dict, explicit: list[str], layer_hint: 
         written.append(memory_store.add_entry(
             user_id, entry["layer"], entry["content"],
             confidence=entry["confidence"], city=entry["city"] or material.get("city", ""),
-            trip_id=trip_id, expires_at=expires_at))
+            trip_id=trip_id, expires_at=expires_at, evidence=entry["evidence"]))
     return written
 
 

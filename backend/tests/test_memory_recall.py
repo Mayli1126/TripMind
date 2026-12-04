@@ -42,10 +42,11 @@ class RecallUnitTests(unittest.TestCase):
         self.assertNotIn("想住海边民宿", text)
 
     def test_layer_labels_present(self):
-        self.seed(("semantic", "偏爱海鲜", 0.8, ""),
+        self.seed(("semantic", "不想排博物馆", 0.8, ""),
                   ("episodic", "去过刘公岛", 0.7, "威海"))
-        text = layered_context(self.user, "威海", "威海 吃海鲜 刘公岛")
-        self.assertIn("[画像]", text)
+        text = layered_context(self.user, "威海", "威海 博物馆 刘公岛")
+        # 引述式注入：语义记忆是历史言行记录而非画像断言（泛化判断留给推理模型）
+        self.assertIn("[偏好记录]曾表示：不想排博物馆", text)
         self.assertIn("[经历]", text)
 
     def test_explicit_prefs_rendered_first(self):

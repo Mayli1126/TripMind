@@ -138,7 +138,11 @@ def layered_context(user_id, city='', instruction='', embedder=None):
         lines = []
         for score, entry in scored[:6]:
             city_tag = f"（{entry['city']}）" if entry.get("city") else ""
-            lines.append(f"[{label(entry['layer'], '参考')}]{entry['content']}{city_tag}")
+            if entry["layer"] == "semantic":
+                # 引述式注入：记忆是历史言行记录而非画像断言，泛化判断留给推理模型
+                lines.append(f"[偏好记录]曾表示：{entry['content']}{city_tag}")
+            else:
+                lines.append(f"[{label(entry['layer'], '参考')}]{entry['content']}{city_tag}")
         recall_text = "\n".join(lines)[:remaining]
         if recall_text:
             parts.append(recall_text)

@@ -36,7 +36,8 @@ class MemoryStoreTests(unittest.TestCase):
         first = memory_store.add_entry(self.user, "semantic", " 不 吃 辣 ", confidence=0.6)
         again = memory_store.add_entry(self.user, "semantic", "不吃辣", confidence=0.9)
         self.assertEqual(again["id"], first["id"], "归一化后同内容应命中同一条")
-        self.assertEqual(again["confidence"], 0.9, "置信度取较高值")
+        # 置信度策略：重复出现走升格下限 0.85（首录已被 0.6 封顶，LLM 单次打分不可信）
+        self.assertGreaterEqual(again["confidence"], 0.85)
         self.assertEqual(len(memory_store.entries(self.user, layer="semantic")), 1)
 
     def test_layer_isolation_in_dedup(self):
@@ -138,3 +139,32 @@ class MemoryLayersApiTests(unittest.TestCase):
     def test_delete_missing_returns_404(self):
         response = self.client.delete("/api/library/memories/layers/nonexistent-id")
         self.assertEqual(response.status_code, 404)
+
+
+class ConfidencePolicyTests(unittest.TestCase):
+    """宁窄勿宽：语义记忆首录封顶 0.6，同类表达再次出现升格 0.85+。"""
+
+    def setUp(self):
+        memory_store.initialize()
+        self.user = f"u_conf_{uuid.uuid4().hex[:10]}"
+
+    def test_first_semantic_entry_capped_at_06(self):
+        row = memory_store.add_entry(self.user, "semantic", "不想排博物馆", confidence=0.95)
+        self.assertEqual(row["confidence"], 0.6, "单次表达不配写成强画像")
+
+    def test_episodic_not_capped(self):
+        row = memory_store.add_entry(self.user, "episodic", "去过威海", confidence=0.8)
+        self.assertEqual(row["confidence"], 0.8, "情景记忆来自用户确认的事实")
+
+    def test_repeat_promotes_to_085(self):
+        memory_store.add_entry(self.user, "semantic", "不想排博物馆", confidence=0.6)
+        again = memory_store.add_entry(self.user, "semantic", "不想排博物馆", confidence=0.5)
+        self.assertGreaterEqual(again["confidence"], 0.85, "同类表达再现应升格")
+
+    def test_evidence_stored_and_kept_on_dedup(self):
+        first = memory_store.add_entry(self.user, "semantic", "不想排博物馆",
+                                       confidence=0.6, evidence="别排博物馆太无聊")
+        self.assertEqual(first["evidence"], "别排博物馆太无聊")
+        again = memory_store.add_entry(self.user, "semantic", "不想排博物馆",
+                                       confidence=0.5, evidence="这次别排博物馆")
+        self.assertEqual(again["evidence"], "这次别排博物馆", "证据应随最新表达更新")

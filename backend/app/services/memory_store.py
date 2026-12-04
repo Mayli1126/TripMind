@@ -40,6 +40,8 @@ def initialize():
         columns = {r['name'] for r in db.execute('PRAGMA table_info(memory_entries)')}
         if 'embedding_json' not in columns:
             db.execute('ALTER TABLE memory_entries ADD COLUMN embedding_json TEXT')
+        if 'evidence' not in columns:
+            db.execute("ALTER TABLE memory_entries ADD COLUMN evidence TEXT NOT NULL DEFAULT ''")
 
 
 def _embed_json(content: str) -> str | None:
@@ -58,7 +60,8 @@ def _row_to_dict(row) -> dict:
 
 def add_entry(user_id: str, layer: str, content: str, *, confidence: float = 0.5,
               city: str = "", trip_id: str | None = None,
-              expires_at: int | None = None, source: str = "inferred") -> dict:
+              expires_at: int | None = None, source: str = "inferred",
+              evidence: str = "") -> dict:
     """写入一条记忆；内容去重（同层同归一化文本）时更新原条目而非重复插入。
 
     超出每用户上限时淘汰置信度最低、最旧的条目。
@@ -70,6 +73,12 @@ def add_entry(user_id: str, layer: str, content: str, *, confidence: float = 0.5
         raise ValueError("记忆内容不能为空")
     if not 0 <= confidence <= 1:
         raise ValueError("置信度必须在 0-1 之间")
+    # 置信度策略（宁窄勿宽）：语义记忆是单次表达的推断，首录最多 0.6——
+    # 单次"别排博物馆"不配写成长期画像；同类表达再次出现时升格到 0.85+。
+    # 情景记忆除外：它来自用户亲口确认的成行事实，无需升格机制。
+    if source == "inferred" and layer == "semantic":
+        confidence = min(confidence, 0.6)
+    evidence = (evidence or "").strip()[:80]
     now = int(time.time())
     normalized = _normalize(content)
     with application_database.connection() as db:
@@ -78,11 +87,14 @@ def add_entry(user_id: str, layer: str, content: str, *, confidence: float = 0.5
             (user_id, layer)).fetchall()
         for row in existing:
             if _normalize(row["content"]) == normalized:
+                # 同内容再次出现 = 证据重复，语义记忆升格到 0.85+（画像才配得上）
+                bumped = max(confidence, 0.85) if layer == "semantic" else max(confidence, 0.8)
                 db.execute(
                     "UPDATE memory_entries SET confidence=MAX(confidence, ?), "
                     "updated_at=?, expires_at=COALESCE(?, expires_at), "
-                    "embedding_json=COALESCE(?, embedding_json) WHERE id=?",
-                    (confidence, now, expires_at, _embed_json(content), row["id"]))
+                    "embedding_json=COALESCE(?, embedding_json), "
+                    "evidence=COALESCE(NULLIF(?, ''), evidence) WHERE id=?",
+                    (bumped, now, expires_at, _embed_json(content), evidence, row["id"]))
                 return _row_to_dict(db.execute(
                     "SELECT * FROM memory_entries WHERE id=?", (row["id"],)).fetchone())
         # 上限治理：超限时淘汰置信度最低、最旧的条目
@@ -99,11 +111,11 @@ def add_entry(user_id: str, layer: str, content: str, *, confidence: float = 0.5
         entry_id = secrets.token_hex(12)
         db.execute(
             "INSERT INTO memory_entries (id, user_id, layer, content, source, confidence, "
-            "city, trip_id, enabled, created_at, updated_at, expires_at, embedding_json) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
+            "city, trip_id, enabled, created_at, updated_at, expires_at, embedding_json, evidence) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)",
             (entry_id, user_id, layer, content, source, confidence,
              city.strip().removesuffix("市"), trip_id, now, now, expires_at,
-             _embed_json(content)))
+             _embed_json(content), evidence))
         return _row_to_dict(db.execute(
             "SELECT * FROM memory_entries WHERE id=?", (entry_id,)).fetchone())
 
