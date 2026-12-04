@@ -148,6 +148,21 @@ npm run dev                      # PowerShell 若禁用 npm.ps1 用 npm.cmd run 
 # 打开 http://localhost:5173
 ```
 
+### Docker 一键启动（推荐）
+
+三容器编排（Redis Stack + FastAPI 后端 + Nginx 前端），含健康检查与数据卷持久化：
+
+```bash
+cp .env.docker.example .env.docker   # 填入密钥，与 .env 的 LLM_*/AMAP_API_KEY 一致
+docker compose --env-file .env.docker build
+docker compose --env-file .env.docker --profile tools run --rm mcp-prepare  # 首次准备地图工具缓存
+docker compose --env-file .env.docker up -d
+docker compose exec -T backend python -m app.services.auth_service create-admin  # 首次创建管理员（交互输入密码）
+# 打开 http://127.0.0.1:8080
+```
+
+说明：容器内默认启用 Redis（持久化队列与 interrupt 恢复）；数据落在 `app-data`/`redis-data` 卷，`docker compose down` 不丢数据；若容器内 uv 拉包失败导致 `/health/ready` 503，重跑一次 `mcp-prepare` 即可，生产环境建议给 `MCP_PACKAGE_INDEX` 配置国内镜像源；停止用 `docker compose down`，重新构建用 `docker compose build`（依赖未变时仅需十几秒）。
+
 ### 推荐体验路径
 
 1. 使用管理员账号登录；其他用户在登录页注册普通账号，各自保存行程、攻略与偏好。
