@@ -37,6 +37,17 @@ def initialize():
         CREATE INDEX IF NOT EXISTS idx_memory_user_layer
           ON memory_entries(user_id, layer, enabled);
         ''')
+        columns = {r['name'] for r in db.execute('PRAGMA table_info(memory_entries)')}
+        if 'embedding_json' not in columns:
+            db.execute('ALTER TABLE memory_entries ADD COLUMN embedding_json TEXT')
+
+
+def _embed_json(content: str) -> str | None:
+    """落库时计算内容向量（best-effort；不可用时存 NULL，读取侧自动降级关键词）。"""
+    from . import memory_embedding_service
+    vector = memory_embedding_service.embed(content)
+    import json as _json
+    return _json.dumps(vector) if vector else None
 
 
 def _row_to_dict(row) -> dict:
@@ -69,8 +80,9 @@ def add_entry(user_id: str, layer: str, content: str, *, confidence: float = 0.5
             if _normalize(row["content"]) == normalized:
                 db.execute(
                     "UPDATE memory_entries SET confidence=MAX(confidence, ?), "
-                    "updated_at=?, expires_at=COALESCE(?, expires_at) WHERE id=?",
-                    (confidence, now, expires_at, row["id"]))
+                    "updated_at=?, expires_at=COALESCE(?, expires_at), "
+                    "embedding_json=COALESCE(?, embedding_json) WHERE id=?",
+                    (confidence, now, expires_at, _embed_json(content), row["id"]))
                 return _row_to_dict(db.execute(
                     "SELECT * FROM memory_entries WHERE id=?", (row["id"],)).fetchone())
         # 上限治理：超限时淘汰置信度最低、最旧的条目
@@ -87,10 +99,11 @@ def add_entry(user_id: str, layer: str, content: str, *, confidence: float = 0.5
         entry_id = secrets.token_hex(12)
         db.execute(
             "INSERT INTO memory_entries (id, user_id, layer, content, source, confidence, "
-            "city, trip_id, enabled, created_at, updated_at, expires_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+            "city, trip_id, enabled, created_at, updated_at, expires_at, embedding_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
             (entry_id, user_id, layer, content, source, confidence,
-             city.strip().removesuffix("市"), trip_id, now, now, expires_at))
+             city.strip().removesuffix("市"), trip_id, now, now, expires_at,
+             _embed_json(content)))
         return _row_to_dict(db.execute(
             "SELECT * FROM memory_entries WHERE id=?", (entry_id,)).fetchone())
 
@@ -118,6 +131,7 @@ def entries_by_layer(user_id: str) -> dict[str, list[dict]]:
     """按层分组的透明度视图（GET /library/memories/layers 的数据源）。"""
     grouped: dict[str, list[dict]] = {layer: [] for layer in LAYERS}
     for row in entries(user_id):
+        row.pop("embedding_json", None)  # 向量数组不外泄给前端
         grouped[row["layer"]].append(row)
     return grouped
 

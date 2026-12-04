@@ -1,0 +1,6 @@
+# 可选依赖：本地 BGE 语义召回（阶段四 4c/4d）
+# 安装：./venv/Scripts/python.exe -m pip install -r requirements-embedding.txt
+# 不装也能跑：layered_context 自动降级为纯关键词召回（4c 行为）。
+# 说明：fastembed 底层是 onnxruntime，无 torch；模型 BAAI/bge-small-zh-v1.5
+# 首次使用时下载约 90MB 到本地缓存，之后完全离线。
+fastembed>=0.9

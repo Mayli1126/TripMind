@@ -28,3 +28,6 @@ os.environ["BAIDU_SEARCH_STANDARD_ENABLED"] = "false"
 
 # 测试默认关 Redis：需要 Redis 的测试自行显式开启并 mock/启动实例
 os.environ.setdefault("REDIS_ENABLED", "false")
+
+# 测试禁用本地向量模型（避免触发 90MB 模型下载）；向量相关测试用注入的假 embedder
+os.environ["EMBEDDING_ENABLED"] = "false"

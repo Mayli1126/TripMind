@@ -84,11 +84,11 @@ def _recall_score(entry, instruction_terms):
 
 
 def layered_context(user_id, city='', instruction='', embedder=None):
-    """分层记忆组装（阶段四 4c）：显式偏好优先 + 推断记忆关键词召回。
+    """分层记忆组装（阶段四 4c/4d 增补）：显式偏好优先 + 推断记忆语义召回。
 
     返回注入 TripRequest.memory_context 的文本；总长 1600 字上限。
-    embedder 为预留的向量召回接口：callable(content)->float 相似度，
-    提供时与关键词得分融合；默认 None 走纯关键词（零新依赖）。
+    召回优先级：显式 embedder 参数 > 本地 BGE（fastembed，读 stored 向量）
+    > 纯关键词。语义模式下关键词与相似度五五融合，门槛 0.3。
     """
     from .preference_memory_service import effective_memories, render_memory
     from .memory_store import entries as inferred_entries
@@ -98,6 +98,15 @@ def layered_context(user_id, city='', instruction='', embedder=None):
     remaining = _CONTEXT_CAP - len("\n".join(parts))
     if remaining > 80:
         instruction_terms = _cjk_bigrams(instruction or "")
+        # 默认语义通道：本地 BGE 可用时算一次指令向量，条目向量读落库存的
+        semantic_service = None
+        instruction_vec = None
+        if embedder is None and instruction.strip():
+            from . import memory_embedding_service
+            if memory_embedding_service.available():
+                instruction_vec = memory_embedding_service.embed(instruction)
+                if instruction_vec:
+                    semantic_service = memory_embedding_service
         scored = []
         try:
             candidates = inferred_entries(user_id)
@@ -107,10 +116,17 @@ def layered_context(user_id, city='', instruction='', embedder=None):
             if entry["city"] and city and _norm_city(entry["city"]) != _norm_city(city):
                 continue  # 城市专属记忆与本次目的地无关，不注入
             keyword_score = _recall_score(entry, instruction_terms)
-            if embedder is not None:
-                # 向量召回模式：关键词与语义相似度五五融合，语义强信号可单独入选
-                score = 0.5 * keyword_score + 0.5 * max(0.0, float(embedder(entry["content"])))
-                if score < 0.3:
+            if embedder is not None or semantic_service is not None:
+                if embedder is not None:
+                    sem_score = max(0.0, float(embedder(entry["content"])))
+                else:
+                    entry_vec = _entry_vector(entry, semantic_service)
+                    sem_score = semantic_service.cosine(entry_vec, instruction_vec) if entry_vec else 0.0
+                # 语义主导融合（0.4 关键词 + 0.6 相似度）：语义召回的存在意义
+                # 就是换说法也能命中，门槛须容忍纯语义命中（实测合法换说法
+                # ~0.28-0.45，无关对 ~0.24 以下，0.25 居中）
+                score = 0.4 * keyword_score + 0.6 * sem_score
+                if score < 0.25:
                     continue
             else:
                 score = keyword_score
@@ -127,6 +143,18 @@ def layered_context(user_id, city='', instruction='', embedder=None):
         if recall_text:
             parts.append(recall_text)
     return "\n".join(parts)[:_CONTEXT_CAP]
+
+
+def _entry_vector(entry, semantic_service):
+    """条目向量：优先读落库存的（蒸馏时算好），缺失时现算一条。"""
+    import json
+    stored = entry.get("embedding_json")
+    if stored:
+        try:
+            return json.loads(stored)
+        except (ValueError, TypeError):
+            pass
+    return semantic_service.embed(entry["content"])
 
 
 def _norm_city(city):
