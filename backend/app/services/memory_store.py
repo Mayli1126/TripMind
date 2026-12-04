@@ -1,0 +1,130 @@
+"""分层长期记忆存储：语义/情景/程序三层推断记忆的读写与生命周期。
+
+与显式偏好（preference_memories）分离存储、读取时统一合并（layered_context）。
+推断记忆一律 source='inferred'：自动写入、用户可见可随时删除。
+冲突铁律：推断记忆永不覆盖显式偏好（写入时与显式冲突的内容直接丢弃）。
+"""
+from __future__ import annotations
+
+import secrets
+import time
+import unicodedata
+
+from ..infrastructure.database import application_database
+
+LAYERS = ("semantic", "episodic", "procedural")
+MAX_CONTENT_CHARS = 400
+MAX_ENTRIES_PER_USER = 50
+
+
+def _normalize(content: str) -> str:
+    """内容归一化：去空白差异与全半角差异，用于去重判定。"""
+    return "".join(unicodedata.normalize("NFKC", content).split()).casefold()
+
+
+def initialize():
+    with application_database.connection() as db:
+        db.executescript('''
+        CREATE TABLE IF NOT EXISTS memory_entries (
+          id TEXT PRIMARY KEY, user_id TEXT NOT NULL,
+          layer TEXT NOT NULL, content TEXT NOT NULL,
+          source TEXT NOT NULL DEFAULT 'inferred',
+          confidence REAL NOT NULL DEFAULT 0.5,
+          city TEXT NOT NULL DEFAULT '', trip_id TEXT,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+          expires_at INTEGER);
+        CREATE INDEX IF NOT EXISTS idx_memory_user_layer
+          ON memory_entries(user_id, layer, enabled);
+        ''')
+
+
+def _row_to_dict(row) -> dict:
+    row = dict(row)
+    row["enabled"] = bool(row["enabled"])
+    return row
+
+
+def add_entry(user_id: str, layer: str, content: str, *, confidence: float = 0.5,
+              city: str = "", trip_id: str | None = None,
+              expires_at: int | None = None, source: str = "inferred") -> dict:
+    """写入一条记忆；内容去重（同层同归一化文本）时更新原条目而非重复插入。
+
+    超出每用户上限时淘汰置信度最低、最旧的条目。
+    """
+    if layer not in LAYERS:
+        raise ValueError(f"未知记忆层: {layer}，应为 {LAYERS} 之一")
+    content = content.strip()[:MAX_CONTENT_CHARS]
+    if not content:
+        raise ValueError("记忆内容不能为空")
+    if not 0 <= confidence <= 1:
+        raise ValueError("置信度必须在 0-1 之间")
+    now = int(time.time())
+    normalized = _normalize(content)
+    with application_database.connection() as db:
+        existing = db.execute(
+            "SELECT * FROM memory_entries WHERE user_id=? AND layer=? AND enabled=1",
+            (user_id, layer)).fetchall()
+        for row in existing:
+            if _normalize(row["content"]) == normalized:
+                db.execute(
+                    "UPDATE memory_entries SET confidence=MAX(confidence, ?), "
+                    "updated_at=?, expires_at=COALESCE(?, expires_at) WHERE id=?",
+                    (confidence, now, expires_at, row["id"]))
+                return _row_to_dict(db.execute(
+                    "SELECT * FROM memory_entries WHERE id=?", (row["id"],)).fetchone())
+        # 上限治理：超限时淘汰置信度最低、最旧的条目
+        count = db.execute(
+            "SELECT COUNT(*) AS n FROM memory_entries WHERE user_id=? AND enabled=1",
+            (user_id,)).fetchone()["n"]
+        if count >= MAX_ENTRIES_PER_USER:
+            victim = db.execute(
+                "SELECT id FROM memory_entries WHERE user_id=? AND enabled=1 "
+                "ORDER BY confidence ASC, updated_at ASC LIMIT 1",
+                (user_id,)).fetchone()
+            if victim:
+                db.execute("DELETE FROM memory_entries WHERE id=?", (victim["id"],))
+        entry_id = secrets.token_hex(12)
+        db.execute(
+            "INSERT INTO memory_entries (id, user_id, layer, content, source, confidence, "
+            "city, trip_id, enabled, created_at, updated_at, expires_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+            (entry_id, user_id, layer, content, source, confidence,
+             city.strip().removesuffix("市"), trip_id, now, now, expires_at))
+        return _row_to_dict(db.execute(
+            "SELECT * FROM memory_entries WHERE id=?", (entry_id,)).fetchone())
+
+
+def _active(row: dict) -> bool:
+    return row["enabled"] and (row["expires_at"] is None or row["expires_at"] > time.time())
+
+
+def entries(user_id: str, layer: str | None = None) -> list[dict]:
+    """列出用户的活跃记忆；可按层过滤，最新更新在前。"""
+    sql = "SELECT * FROM memory_entries WHERE user_id=? AND enabled=1"
+    params: list = [user_id]
+    if layer:
+        if layer not in LAYERS:
+            raise ValueError(f"未知记忆层: {layer}")
+        sql += " AND layer=?"
+        params.append(layer)
+    sql += " ORDER BY updated_at DESC"
+    with application_database.connection() as db:
+        rows = [_row_to_dict(r) for r in db.execute(sql, tuple(params))]
+    return [r for r in rows if _active(r)]
+
+
+def entries_by_layer(user_id: str) -> dict[str, list[dict]]:
+    """按层分组的透明度视图（GET /library/memories/layers 的数据源）。"""
+    grouped: dict[str, list[dict]] = {layer: [] for layer in LAYERS}
+    for row in entries(user_id):
+        grouped[row["layer"]].append(row)
+    return grouped
+
+
+def delete_entry(user_id: str, entry_id: str) -> bool:
+    """硬删除一条记忆；只能删自己的（user_id 校验内置于 WHERE）。"""
+    with application_database.connection() as db:
+        cursor = db.execute(
+            "DELETE FROM memory_entries WHERE id=? AND user_id=?", (entry_id, user_id))
+        return cursor.rowcount > 0

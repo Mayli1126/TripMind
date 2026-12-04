@@ -25,6 +25,22 @@ from ...models.schemas import TripPlan
 router = APIRouter(prefix="/library", tags=["个人行程库"])
 
 
+@router.get("/memories/layers")
+def list_memory_layers(request: Request):
+    """分层列出用户的长期记忆（语义/情景/程序），推断记忆带 source 标记。"""
+    from ...services import memory_store
+    return memory_store.entries_by_layer(current_user(request)["id"])
+
+
+@router.delete("/memories/layers/{entry_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_memory_layer(entry_id: str, request: Request):
+    """删除一条长期记忆；只能删除自己的条目。"""
+    from ...services import memory_store
+    if not memory_store.delete_entry(current_user(request)["id"], entry_id):
+        raise HTTPException(status_code=404, detail="记忆条目不存在或已删除")
+
+
+
 @router.post("/trips", response_model=SavedTripDetail, status_code=status.HTTP_201_CREATED)
 def create_trip(payload: SavedTripCreate, request: Request):
     return trip_store_service.create_trip(payload, owner_id=current_user(request)["id"])

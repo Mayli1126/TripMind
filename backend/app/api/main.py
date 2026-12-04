@@ -61,6 +61,8 @@ async def startup_event():
     initialize_submissions()
     from ..services.conversation_store import initialize
     initialize()
+    from ..services.memory_store import initialize as initialize_memory
+    initialize_memory()
     from ..services.advisory_refresh_service import initialize as initialize_advisories
     initialize_advisories()
     if not auth_service.has_admin():
