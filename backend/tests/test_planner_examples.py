@@ -3,7 +3,7 @@ import json
 import unittest
 from unittest.mock import Mock
 
-from test_planning_feedback import fixture
+from tests.test_planning_feedback import fixture
 from app.services.planner_examples import INITIAL_EXAMPLE, REPAIR_EXAMPLE
 from app.services.planner_arrangement_service import Arrangement, invoke_planner, arrange_researched_plan
 from app.services.planning_repair_service import RepairArrangement

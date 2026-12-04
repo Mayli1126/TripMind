@@ -7,7 +7,7 @@ from app.models.schemas import Location
 from app.services.planner_context_service import build_planner_context, compact_schema
 from app.services.planner_arrangement_service import Arrangement, arrange_researched_plan
 from app.services.day_pipeline_service import build_day_capacities
-from test_planning_feedback import fixture
+from tests.test_planning_feedback import fixture
 
 
 class PlannerContextTests(TestCase):

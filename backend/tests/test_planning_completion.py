@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
-from test_planning_feedback import fixture
+from tests.test_planning_feedback import fixture
 from app.models.candidate import CandidatePlace
 from app.models.schemas import Location, POIInfo, RouteLeg, RouteAnchor
 from app.services.planning_feedback_service import build_planning_feedback

@@ -9,7 +9,7 @@ from app.services.itinerary_schedule_service import itinerary_schedule_service
 from app.services.transport_selection_service import select_transport
 from app.services.trip_store_service import TripStoreService
 from app.services.road_route_service import RoadRouteResolver, _CACHE
-from test_trip_quality import make_request, make_day
+from tests.test_trip_quality import make_request, make_day
 
 class TransportSelectionTests(TestCase):
     def test_cycling_api(self):

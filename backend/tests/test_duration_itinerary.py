@@ -3,7 +3,7 @@ import json
 import unittest
 from unittest.mock import Mock
 
-from test_planning_feedback import fixture
+from tests.test_planning_feedback import fixture
 from app.models.schemas import Hotel, IntercityJourney, RouteLeg
 from app.services.itinerary_schedule_service import itinerary_schedule_service
 from app.services.planning_feedback_service import build_planning_feedback

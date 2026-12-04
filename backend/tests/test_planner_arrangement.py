@@ -3,7 +3,7 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 
-from test_planning_feedback import fixture
+from tests.test_planning_feedback import fixture
 from app.services.planner_arrangement_service import arrange_researched_plan
 from app.services.planning_repair_service import repair_planning_once
 from app.services.tourism_research_service import TourismResearchError

@@ -2,7 +2,7 @@
 import json
 from unittest import TestCase
 from unittest.mock import Mock, patch
-from test_tourism_search import request, fixture
+from tests.test_tourism_search import request, fixture
 from app.services.tourism_research_service import research_tourism
 from app.services.planner_arrangement_service import arrange_researched_plan
 from app.services.planner_context_service import build_planner_context
