@@ -8,6 +8,16 @@ day_pipeline_service 原样迁入（字节级搬移，金样测试 tests/test_ha
 from __future__ import annotations
 
 import json
+from typing import TYPE_CHECKING
+
+from .protocol import PromptContext
+
+if TYPE_CHECKING:
+    # DayCapacity 定义在 day_pipeline_service——运行时不导入避免循环依赖
+    # （day_pipeline -> harness.context），仅静态检查用；TripPlan/TripRequest
+    # 来自 models 层，正常导入
+    from ..models.schemas import TripPlan, TripRequest
+    from ..services.day_pipeline_service import DayCapacity
 
 
 # ---- 迁自 revision_graph.py：修订解析模板与计划骨架 ----
@@ -326,7 +336,6 @@ def describe(task: str, *, payload_keys: tuple[str, ...] = (),
              summary: str = "", preferences_count: int = 0,
              extras: dict | None = None) -> "PromptContext":
     """登记一次调用的上下文来源（溯源元数据，不影响组装结果）。"""
-    from .protocol import PromptContext
     if task not in _KNOWN_TASKS:
         raise ValueError(f"未知任务标识: {task}，已知: {sorted(_KNOWN_TASKS)}")
     return PromptContext(
