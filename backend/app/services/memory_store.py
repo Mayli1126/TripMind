@@ -42,6 +42,14 @@ def initialize():
             db.execute('ALTER TABLE memory_entries ADD COLUMN embedding_json TEXT')
         if 'evidence' not in columns:
             db.execute("ALTER TABLE memory_entries ADD COLUMN evidence TEXT NOT NULL DEFAULT ''")
+        # 程序记忆（4d）：编辑行为计数器——同类动作跨版本出现才升格为倾向
+        db.execute('''
+        CREATE TABLE IF NOT EXISTS memory_action_stats (
+          user_id TEXT NOT NULL, action_key TEXT NOT NULL,
+          count INTEGER NOT NULL DEFAULT 0,
+          examples TEXT NOT NULL DEFAULT '[]',
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (user_id, action_key));''')
 
 
 def _embed_json(content: str) -> str | None:
@@ -154,3 +162,44 @@ def delete_entry(user_id: str, entry_id: str) -> bool:
         cursor = db.execute(
             "DELETE FROM memory_entries WHERE id=? AND user_id=?", (entry_id, user_id))
         return cursor.rowcount > 0
+
+
+# ---- 程序记忆（4d）：编辑行为计数 ----
+
+ACTION_PROMOTIONS = {
+    # action_key 前缀 → 人类可读模板（{category} 占位）
+    "del": "多次修订中删除「{category}」类景点",
+    "density:reduce": "倾向压缩单日安排密度",
+    "density:increase": "倾向加大单日安排密度",
+    "budget:reduce": "倾向下调行程预算",
+    "budget:increase": "倾向上调行程预算",
+}
+
+
+def bump_action(user_id: str, action_key: str, example: str) -> int:
+    """累计一次编辑动作；返回当前次数。examples 只留最近 5 条证据。"""
+    import json as _json
+    now = int(time.time())
+    with application_database.connection() as db:
+        row = db.execute(
+            "SELECT count, examples FROM memory_action_stats WHERE user_id=? AND action_key=?",
+            (user_id, action_key)).fetchone()
+        if row:
+            count = row["count"] + 1
+            examples = _json.loads(row["examples"])
+        else:
+            count, examples = 1, []
+        examples.append(example)
+        db.execute(
+            "INSERT INTO memory_action_stats (user_id, action_key, count, examples, updated_at) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id, action_key) DO UPDATE SET "
+            "count=excluded.count, examples=excluded.examples, updated_at=excluded.updated_at",
+            (user_id, action_key, count, _json.dumps(examples[-5:], ensure_ascii=False), now))
+    return count
+
+
+def action_stats(user_id: str) -> list[dict]:
+    with application_database.connection() as db:
+        return [dict(r) for r in db.execute(
+            "SELECT * FROM memory_action_stats WHERE user_id=? AND count>=? ORDER BY count DESC",
+            (user_id, 2))]

@@ -8,6 +8,8 @@ from app.services import memory_store
 
 class MemoryStoreTests(unittest.TestCase):
     def setUp(self):
+        from tests import use_temp_db
+        use_temp_db(self)
         memory_store.initialize()
         self.user = f"u_{uuid.uuid4().hex[:10]}"
 
@@ -145,6 +147,8 @@ class ConfidencePolicyTests(unittest.TestCase):
     """宁窄勿宽：语义记忆首录封顶 0.6，同类表达再次出现升格 0.85+。"""
 
     def setUp(self):
+        from tests import use_temp_db
+        use_temp_db(self)
         memory_store.initialize()
         self.user = f"u_conf_{uuid.uuid4().hex[:10]}"
 

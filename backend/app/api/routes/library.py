@@ -191,12 +191,15 @@ def trip_feedback(trip_id: str, payload: TripFeedbackRequest, request: Request):
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     if payload.went:
+        user_id = current_user(request)["id"]
         visited = [item.item_key for item in trip_store_service.get_progress(trip_id).items
                    if item.completed]
         memory_distill_service.schedule_distill(
             memory_distill_service.distill_episodic,
-            current_user(request)["id"], detail.request, detail.plan,
-            visited, payload.note)
+            user_id, detail.request, detail.plan, visited, payload.note)
+        # 程序记忆：成行意味着行为链完整，收割整条版本链的编辑倾向
+        memory_distill_service.schedule_distill(
+            memory_distill_service.harvest_procedural, user_id, trip_id)
     return detail
 
 

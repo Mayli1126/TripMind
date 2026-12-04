@@ -1,6 +1,7 @@
 """4b 记忆蒸馏测试：事件驱动抽取、显式冲突过滤、畸形输入容错、状态流转。"""
 import json
 import unittest
+import uuid
 
 from app.services import memory_store, memory_distill_service as distill
 from tests.test_revision_graph import _plan, _request
@@ -24,8 +25,10 @@ def distill_payload(entries):
 
 class SemanticDistillTests(unittest.TestCase):
     def setUp(self):
+        from tests import use_temp_db
+        use_temp_db(self)
         memory_store.initialize()
-        self.user = f"u_distill_{self.id()[-12:]}"
+        self.user = f"u_distill_{uuid.uuid4().hex[:10]}"
 
     def test_semantic_happy_path(self):
         llm = FakeLLM(distill_payload([
@@ -162,3 +165,74 @@ def make_plan_stub():
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProceduralHarvestTests(unittest.TestCase):
+    """4d 程序记忆：版本 diff 提取动作、两次才升格、证据带具体例子。"""
+
+    def setUp(self):
+        from tests import use_temp_db
+        use_temp_db(self)
+        memory_store.initialize()
+        self.user = f"u_proc_{uuid.uuid4().hex[:10]}"
+
+    def _plans(self):
+        from app.models.schemas import TripPlan, Budget
+        from tests.test_revision_graph import _plan
+        base = _plan()
+        # 两个历史文化类景点分别在不同版本被删 → del:历史文化 跨 2 次 diff，可升格
+        base.days[0].attractions[0].category = "历史文化"  # 故宫博物院
+        base.days[1].attractions[0].category = "历史文化"  # 南锣鼓巷
+        plan_b = base.model_copy(deep=True)
+        plan_b.days[0].attractions = [a for a in plan_b.days[0].attractions
+                                      if a.name != "故宫博物院"]
+        plan_c = plan_b.model_copy(deep=True)
+        plan_c.days[1].attractions = [a for a in plan_c.days[1].attractions
+                                      if a.name != "南锣鼓巷"]
+        return base, plan_b, plan_c
+
+    def test_actions_extracted_and_promoted_on_second_trip(self):
+        from app.services.memory_distill_service import harvest_procedural
+        base, plan_b, plan_c = self._plans()
+        versions = [(1, base, "初始"), (2, plan_b, "删故宫"), (3, plan_c, "再删一处")]
+
+        class FakeStore:
+            def iter_version_plans(self, trip_id):
+                return versions
+
+        written = harvest_procedural(self.user, "trip-x", store=FakeStore())
+        contents = {w["content"] for w in written}
+        self.assertTrue(any("历史文化" in c for c in contents),
+                        "删除故宫（历史文化类）应升格为倾向")
+        stats = {s["action_key"]: s for s in memory_store.action_stats(self.user)}
+        self.assertGreaterEqual(stats["del:历史文化"]["count"], 2)
+
+    def test_density_action_extracted(self):
+        from app.services.memory_distill_service import _extract_actions
+        base, plan_b, _ = self._plans()
+        # 一次修订共删两个景点 → 总密度 -2，应识别为 density:reduce
+        plan_b.days[0].attractions = plan_b.days[0].attractions[:1]
+        plan_b.days[1].attractions = plan_b.days[1].attractions[:2]
+        keys = [k for k, _ in _extract_actions(base, plan_b, "删掉几个")]
+        self.assertIn("density:reduce", keys)
+
+    def test_single_occurrence_not_promoted(self):
+        from app.services.memory_distill_service import harvest_procedural
+        base, plan_b, _ = self._plans()
+        versions = [(1, base, "初始"), (2, plan_b, "删故宫")]
+
+        class FakeStore:
+            def iter_version_plans(self, trip_id):
+                return versions
+
+        written = harvest_procedural(self.user, "trip-y", store=FakeStore())
+        self.assertEqual(written, [], "单次动作不写倾向（防偶然污染）")
+
+    def test_budget_action_detected(self):
+        from app.services.memory_distill_service import _extract_actions
+        from app.models.schemas import Budget
+        base, plan_b, _ = self._plans()
+        plan_a2 = base.model_copy(update={"budget": Budget(total=5000, per_person=5000, over_budget=False)})
+        plan_b2 = plan_b.model_copy(update={"budget": Budget(total=3000, per_person=3000, over_budget=False)})
+        keys = [k for k, _ in _extract_actions(plan_a2, plan_b2, "砍预算")]
+        self.assertIn("budget:reduce", keys)

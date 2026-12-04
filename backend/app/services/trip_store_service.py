@@ -281,6 +281,19 @@ class TripStoreService:
             ],
         )
 
+    def iter_version_plans(self, trip_id: str) -> list[tuple[int, object, str]]:
+        """按版本序返回 [(version, TripPlan, change_note)]，供程序记忆 diff。"""
+        with self._connection() as connection:
+            exists = connection.execute("SELECT 1 FROM trips WHERE id=?", (trip_id,)).fetchone()
+            if exists is None:
+                raise KeyError(trip_id)
+            rows = connection.execute(
+                "SELECT version, plan_json, change_note FROM trip_versions "
+                "WHERE trip_id=? ORDER BY version", (trip_id,)).fetchall()
+        from ..models.schemas import TripPlan
+        return [(r["version"], TripPlan.model_validate_json(r["plan_json"]), r["change_note"])
+                for r in rows]
+
     def commit_trip(self, trip_id: str) -> SavedTripDetail:
         """用户拍板「这趟定下来了」：planned → committed。
 

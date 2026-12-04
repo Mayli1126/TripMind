@@ -8,6 +8,8 @@ from app.services.conversation_store import layered_context, _cjk_bigrams, _reca
 
 class RecallUnitTests(unittest.TestCase):
     def setUp(self):
+        from tests import use_temp_db
+        use_temp_db(self)
         memory_store.initialize()
         self.user = f"u_recall_{uuid.uuid4().hex[:10]}"
 

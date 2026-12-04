@@ -31,3 +31,20 @@ os.environ.setdefault("REDIS_ENABLED", "false")
 
 # 测试禁用本地向量模型（避免触发 90MB 模型下载）；向量相关测试用注入的假 embedder
 os.environ["EMBEDDING_ENABLED"] = "false"
+
+
+def use_temp_db(testcase):
+    """把 application_database 指到临时库并在测试结束销毁（防污染真实 dev DB）。"""
+    from pathlib import Path as _Path
+    from tempfile import TemporaryDirectory as _Temp
+    from unittest import mock as _mock
+    from app.infrastructure.database import application_database
+    temp = _Temp()
+    testcase.addCleanup(temp.cleanup)
+    patcher = _mock.patch.object(application_database, "path",
+                                 _Path(temp.name) / "test_memory.db")
+    patcher.start()
+    testcase.addCleanup(patcher.stop)
+    from app.services import conversation_store, memory_store
+    conversation_store.initialize()
+    memory_store.initialize()

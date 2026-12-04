@@ -192,3 +192,81 @@ def schedule_distill(func, *args) -> None:
         except Exception:
             logger.exception("后台记忆蒸馏失败（已静默）")
     threading.Thread(target=_worker, daemon=True, name="memory-distill").start()
+
+
+# ---- 程序记忆（4d）：从版本链 diff 统计编辑倾向 ----
+
+def _extract_actions(plan_a, plan_b, change_note: str) -> list[tuple[str, str]]:
+    """对比相邻两版计划，提取 [(action_key, 证据)]。
+
+    v1 只统计类别级动作：删除类目、单日密度变化（±2 以上）、预算增减。
+    """
+    actions = []
+    names_b = {a.name for d in plan_b.days for a in d.attractions}
+    for day in plan_a.days:
+        for attraction in day.attractions:
+            if attraction.name not in names_b:
+                category = attraction.category or "景点"
+                actions.append((f"del:{category}",
+                                f"删除「{attraction.name}」（{category}）"))
+    places_a = sum(len(d.attractions) for d in plan_a.days)
+    places_b = sum(len(d.attractions) for d in plan_b.days)
+    note = f"（{change_note[:30]}）" if change_note else ""
+    if places_a - places_b >= 2:
+        actions.append(("density:reduce", f"单日地点总数 {places_a}→{places_b}{note}"))
+    elif places_b - places_a >= 2:
+        actions.append(("density:increase", f"单日地点总数 {places_a}→{places_b}{note}"))
+    budget_a = plan_a.budget.total if plan_a.budget else None
+    budget_b = plan_b.budget.total if plan_b.budget else None
+    if budget_a and budget_b and budget_b < budget_a:
+        actions.append(("budget:reduce", f"预算 {budget_a}→{budget_b}"))
+    elif budget_a and budget_b and budget_b > budget_a:
+        actions.append(("budget:increase", f"预算 {budget_a}→{budget_b}"))
+    return actions
+
+
+def _procedural_content(action_key: str) -> str:
+    from . import memory_store
+    if ":" in action_key and action_key.startswith("del:"):
+        return memory_store.ACTION_PROMOTIONS["del"].format(category=action_key.split(":", 1)[1])
+    return memory_store.ACTION_PROMOTIONS.get(action_key, f"编辑行为模式：{action_key}")
+
+
+def harvest_procedural(user_id: str, trip_id: str, *, store=None) -> list[dict]:
+    """成行确认事件：收割该行程全部版本 diff 的编辑行为，升格为倾向记忆。
+
+    升格铁律与蒸馏同源：同类动作跨版本出现 ≥2 次才写（单次不写，
+    防一次偶然污染）；evidence 带最近的具体例子。
+    """
+    store = store or _default_trip_store()
+    versions = store.iter_version_plans(trip_id)
+    written = []
+    for (_, plan_a, note_a), (_, plan_b, _) in zip(versions, versions[1:]):
+        # 升格按"跨版本出现的 diff 次数"计：同一次修订删多个同类景点只算一次
+        # （一次删俩博物馆是同一个意图，不是两份证据）
+        pair_actions: dict[str, list[str]] = {}
+        for action_key, example in _extract_actions(plan_a, plan_b, note_a):
+            pair_actions.setdefault(action_key, []).append(example)
+        for action_key, examples in pair_actions.items():
+            count = memory_store.bump_action(user_id, action_key, "；".join(examples))
+            if count < 2:
+                continue  # 单次不写
+            stats = {s["action_key"]: s for s in memory_store.action_stats(user_id)}
+            stored_examples = json.loads(stats.get(action_key, {}).get("examples", "[]"))
+            content = _procedural_content(action_key)
+            written.append(memory_store.add_entry(
+                user_id, "procedural", content,
+                confidence=min(0.9, 0.5 + 0.15 * count),
+                evidence="；".join(stored_examples[-3:])))
+    # 同一动作可能反复写同一条目——add_entry 去重会合并，返回去重后的实际条目
+    seen, unique = set(), []
+    for row in written:
+        if row["id"] not in seen:
+            seen.add(row["id"])
+            unique.append(row)
+    return unique
+
+
+def _default_trip_store():
+    from .trip_store_service import trip_store_service
+    return trip_store_service
