@@ -10,6 +10,12 @@
     </section>
 
     <section class="trip-content">
+      <div class="tabs">
+        <button :class="{ active: tab === 'trips' }" @click="switchTab('trips')">我的行程</button>
+        <button :class="{ active: tab === 'favorites' }" @click="switchTab('favorites')">我收藏的</button>
+      </div>
+
+      <template v-if="tab === 'trips'">
       <div v-if="loading" class="state-card"><a-spin /><span>正在整理你的行程…</span></div>
       <div v-else-if="!trips.length" class="empty-card">
         <div class="empty-mark">⌁</div>
@@ -46,6 +52,40 @@
           <button class="delete-button" aria-label="删除行程" @click="removeTrip(trip.id, trip.title)">删除</button>
         </article>
       </div>
+      </template>
+
+      <!-- 我收藏的：收藏的是引用，点进去看到的是作者的分享页（只读，不能修改） -->
+      <template v-else>
+        <div v-if="favoritesLoading" class="state-card"><a-spin /><span>正在加载收藏…</span></div>
+        <div v-else-if="!favorites.length" class="empty-card">
+          <div class="empty-mark">☆</div>
+          <h2>还没有收藏</h2>
+          <p>在广场看到喜欢的行程，点「收藏」就会出现在这里。</p>
+          <router-link to="/plaza">去广场逛逛</router-link>
+        </div>
+        <div v-else class="trip-grid">
+          <article v-for="item in favorites" :key="item.id" class="trip-card">
+            <router-link :to="item.url" class="trip-link">
+              <div class="card-visual" :class="{ 'has-photo': item.cover_url }">
+                <img v-if="item.cover_url" :src="item.cover_url" :alt="item.city" loading="lazy" />
+                <span v-else>{{ cityInitial(item.city) }}</span>
+                <div class="trip-status planned">收藏</div>
+              </div>
+              <div class="card-body">
+                <div class="card-kicker">{{ item.start_date }} — {{ item.end_date }}</div>
+                <h2>{{ item.title }}</h2>
+                <div class="card-city">📍 {{ item.city }} · {{ item.days }} 天</div>
+                <div class="card-footer">
+                  <span>由 {{ item.author }} 分享</span>
+                  <strong>查看 →</strong>
+                </div>
+              </div>
+            </router-link>
+            <div class="favorite-note">只读收藏 · 作者修改会同步更新</div>
+            <button class="delete-button" aria-label="取消收藏" @click="removeFavorite(item)">取消收藏</button>
+          </article>
+        </div>
+      </template>
     </section>
   </div>
 </template>
@@ -53,11 +93,45 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { Modal, Spin as ASpin, message } from 'ant-design-vue'
-import { deleteSavedTrip, listSavedTrips } from '@/services/api'
-import type { SavedTripSummary } from '@/types'
+import { deleteSavedTrip, listFavoritePosts, listSavedTrips,
+  togglePlazaFavorite } from '@/services/api'
+import type { PlazaFeedItem, SavedTripSummary } from '@/types'
 
 const loading = ref(true)
 const trips = ref<SavedTripSummary[]>([])
+
+// 我的收藏（只读引用）：收藏的是帖子，不是可编辑的行程副本
+const tab = ref<'trips' | 'favorites'>('trips')
+const favorites = ref<PlazaFeedItem[]>([])
+const favoritesLoading = ref(false)
+let favoritesLoaded = false
+
+const loadFavorites = async () => {
+  favoritesLoading.value = true
+  try {
+    favorites.value = (await listFavoritePosts(0, 48)).items
+    favoritesLoaded = true
+  } catch {
+    message.error('收藏加载失败，请稍后重试')
+  } finally {
+    favoritesLoading.value = false
+  }
+}
+
+const switchTab = async (next: 'trips' | 'favorites') => {
+  tab.value = next
+  if (next === 'favorites' && !favoritesLoaded) await loadFavorites()
+}
+
+const removeFavorite = async (item: PlazaFeedItem) => {
+  try {
+    await togglePlazaFavorite(item.id)
+    favorites.value = favorites.value.filter(favorite => favorite.id !== item.id)
+    message.success('已取消收藏')
+  } catch {
+    message.error('操作失败，请稍后重试')
+  }
+}
 
 onMounted(async () => {
   try {
@@ -120,6 +194,10 @@ const removeTrip = (id: string, title: string) => {
 h1 { margin: 10px 0 8px; font-size: clamp(38px, 5vw, 58px); letter-spacing: -2px; }
 .trips-hero p { max-width: 600px; margin: 0; color: #aeb9ca; line-height: 1.8; }
 .new-trip { padding: 13px 18px; border-radius: 11px; color: #14213d; background: white; font-weight: 800; text-decoration: none; white-space: nowrap; }
+.tabs { display: flex; gap: 8px; margin-bottom: 18px; }
+.tabs button { border: 1px solid #e3e9f0; border-radius: 999px; padding: 8px 20px; background: #fff; color: #5b6a7e; font-size: 13px; font-weight: 700; cursor: pointer; }
+.tabs button.active { background: #14213d; border-color: #14213d; color: #fff; }
+.favorite-note { padding: 0 20px 10px; color: #9aa7b8; font-size: 12px; }
 .trip-content { max-width: 1236px; margin: 0 auto; padding: 44px 28px 80px; }
 .trip-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 22px; }
 .trip-card { position: relative; overflow: hidden; border: 1px solid #e3e9f0; border-radius: 18px; background: white; box-shadow: 0 14px 34px rgba(30,47,72,.07); transition: transform .2s ease, box-shadow .2s ease; }

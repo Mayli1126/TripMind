@@ -7,7 +7,8 @@ import { authState, initializeAuth, sessionExpired } from './services/auth'
 const router = createRouter({
   history: createWebHistory(),
   routes: [
-    { path: '/conversations', component: () => import('./views/ConversationHistory.vue') },
+    // 历史对话页已下线：从行程/对话进入即可看到，旧链接重定向到我的行程
+    { path: '/conversations', redirect: '/trips' },
     { path: '/memories', component: () => import('./views/TravelMemories.vue') },
     { path: '/login', name: 'Login', component: () => import('./views/Login.vue') },
     { path: '/admin', name: 'Admin', component: () => import('./views/Admin.vue') },
@@ -30,6 +31,18 @@ const router = createRouter({
       path: '/trips',
       name: 'Trips',
       component: () => import('./views/MyTrips.vue')
+    },
+    {
+      path: '/plaza',
+      name: 'Plaza',
+      component: () => import('./views/PlazaHome.vue'),
+      meta: { public: true }
+    },
+    {
+      path: '/plaza/s/:slug',
+      name: 'PlazaPost',
+      component: () => import('./views/PlazaPost.vue'),
+      meta: { public: true }  // 分享链接免登录可看
     },
     {
       path: '/memories/layers',
@@ -62,7 +75,7 @@ const router = createRouter({
 router.beforeEach(async to => {
   try { await initializeAuth() }
   catch { return to.name === 'Login' ? true : { name: 'Login', query: { redirect: to.fullPath } } }
-  if (!authState.user && to.name !== 'Login') return { name: 'Login', query: { redirect: to.fullPath } }
+  if (!authState.user && to.name !== 'Login' && !to.meta.public) return { name: 'Login', query: { redirect: to.fullPath } }
   if (authState.user && to.name === 'Login') return { name: 'Home' }
   if (to.name === 'Admin' && authState.user?.role !== 'admin') return { name: 'Home' }
 })

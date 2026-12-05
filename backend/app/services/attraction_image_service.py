@@ -367,6 +367,57 @@ class AttractionImageService:
         value = metadata.get(key, {})
         return str(value.get("value", "")) if isinstance(value, dict) else ""
 
+    def get_images_bulk(self, pairs: list[tuple[str, str]], deadline_seconds: float = 2.5,
+                        workers: int = 6) -> dict[str, str]:
+        """批量取图（分享页用）：缓存优先、并行、到点即放弃未完成项。
+
+        分享页是别人第一次打开的地方，不能为了一张图让整页等十几秒——
+        超时未返回的景点只是没有图（前端回退首字色块），不阻塞页面。
+        """
+        import os
+        import time as _time
+        from concurrent.futures import ThreadPoolExecutor, wait
+
+        if os.environ.get("ATTRACTION_IMAGE_ENABLED", "true").lower() == "false":
+            return {}
+        result: dict[str, str] = {}
+        pending: list[tuple[str, str]] = []
+        for name, city in pairs:
+            clean = (name or "").strip()
+            if not clean or clean in result or any(clean == n for n, _ in pending):
+                continue
+            cached = _image_cache_read(clean, city)
+            if cached and cached.get("photo_url"):
+                result[clean] = cached["photo_url"]
+            else:
+                pending.append((clean, city))
+        if not pending:
+            return result
+
+        def _fetch(pair: tuple[str, str]):
+            name, city = pair
+            try:
+                image = self.get_attraction_image(name, city)
+            except Exception as exc:  # 图源故障不影响页面，只是这张没有图
+                logger.warning(f"景点图片获取失败({name}): {exc}")
+                return name, None
+            return name, (image or {}).get("photo_url")
+
+        executor = ThreadPoolExecutor(max_workers=min(workers, len(pending)))
+        try:
+            futures = [executor.submit(_fetch, pair) for pair in pending]
+            done, _ = wait(futures, timeout=deadline_seconds)
+            for future in done:
+                try:
+                    name, url = future.result()
+                except Exception:
+                    continue
+                if url:
+                    result[name] = url
+        finally:
+            executor.shutdown(wait=False)
+        return result
+
     @staticmethod
     def _strip_html(value: str) -> str:
         return re.sub(r"<[^>]+>", "", value).strip()

@@ -555,3 +555,65 @@ export interface TripExpenseSummary {
   budget_total: number | null
   diff: number | null
 }
+
+
+// ---- 广场（2.5 一期）：实时引用式分享 ----
+
+export interface PlazaPostSummary {
+  id: string
+  trip_id: string
+  slug: string
+  hide_budget: boolean
+  status: string
+  created_at: number
+  url: string
+}
+
+export interface PlazaPostDetail {
+  id: string
+  slug: string
+  trip_id: string
+  city: string
+  title: string
+  start_date: string
+  end_date: string
+  days: number
+  plan: TripPlan
+  hide_budget: boolean
+  cover_url: string | null
+  // 分享者给景点写的一句话（可选，键为景点名）
+  notes: Record<string, string>
+  viewer_liked: boolean
+  viewer_faved: boolean
+  like_count: number
+  fav_count: number
+  copy_count: number
+  created_at: number
+  author: string
+  is_owner: boolean
+}
+
+export interface PlazaFeedItem {
+  id: string
+  slug: string
+  trip_id: string
+  title: string
+  city: string
+  start_date: string
+  end_date: string
+  days: number
+  cover_url: string | null
+  like_count: number
+  fav_count: number
+  copy_count: number
+  created_at: number
+  author: string
+  url: string
+}
+
+export interface PlazaFeedResponse {
+  items: PlazaFeedItem[]
+  has_more: boolean
+  next_offset: number
+  sort: string
+}

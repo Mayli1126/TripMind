@@ -11,6 +11,7 @@ from ..services.auth_service import auth_service
 from .auth import AuthMiddleware
 from .routes import auth
 from .routes import conversations
+from .routes import plaza
 from ..services.runtime_service import runtime_status, warmup_planning_runtime
 from ..infrastructure.applog import get_logger
 
@@ -50,6 +51,7 @@ app.include_router(guide.router, prefix="/api")
 app.include_router(planner_chat.router, prefix="/api")
 app.include_router(auth.router, prefix="/api")
 app.include_router(conversations.router, prefix="/api")
+app.include_router(plaza.router, prefix="/api")
 app.include_router(auth.admin_router, prefix="/api")
 
 

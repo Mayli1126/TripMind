@@ -11,7 +11,10 @@ from ..services.auth_service import COOKIE_NAME, auth_service
 
 _PUBLIC = {"/api/auth/status", "/api/auth/login", "/api/auth/register"}
 # 地图查询同样消耗服务端配额，不作为匿名代理公开。
-_PRIVATE = ("/api/library", "/api/guide-sources", "/api/trip", "/api/planner-chat", "/api/admin", "/api/auth", "/api/map", "/api/poi")
+_PRIVATE = ("/api/library", "/api/guide-sources", "/api/trip", "/api/planner-chat", "/api/admin",
+            "/api/auth", "/api/map", "/api/poi", "/api/plaza")
+# 广场的读端点是公开的（列表与分享链接可匿名查看）：登录态可选，有 cookie 就带上 is_owner 判定。
+_PRIVATE_OPTIONAL = re.compile(r"^/api/plaza/posts$|^/api/plaza/posts/[^/]+(/cover)?$")
 _RESOURCES = (
     (re.compile(r"^/api/library/trips/([^/]+)"), "trip"),
     (re.compile(r"^/api/guide-sources/([^/]+)"), "guide"),
@@ -38,6 +41,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if path in _PUBLIC:
             return await call_next(request)
         user = auth_service.session_user(request.cookies.get(COOKIE_NAME))
+        if _PRIVATE_OPTIONAL.match(path) and request.method in {"GET", "HEAD"}:
+            # 公开分享页：匿名可看，登录则带上用户身份（作者可见「停止分享」）
+            if user:
+                request.state.user = user
+            return await call_next(request)
         if not user:
             return JSONResponse({"detail": "请先登录，或重新登录已过期的会话"}, status_code=401)
         request.state.user = user

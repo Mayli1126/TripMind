@@ -1,6 +1,6 @@
 <template>
   <div class="chat-home" :class="{ 'in-conversation': inConversation }">
-    <div class="cloud-status">{{ cloud.syncMessage.value }} · <router-link to="/conversations">历史对话</router-link> · <router-link to="/memories">旅行偏好</router-link></div>
+    <div class="cloud-status">{{ cloud.syncMessage.value }} · <router-link to="/memories">旅行偏好</router-link></div>
     <template v-if="!inConversation">
       <section id="planner" class="welcome">
         <h1>开始计划下一段旅程</h1>

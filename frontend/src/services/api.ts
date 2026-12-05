@@ -12,6 +12,9 @@ import type {
   SavedTripDetail,
   SavedTripSummary,
   MemoryLayersResponse,
+  PlazaFeedResponse,
+  PlazaPostDetail,
+  PlazaPostSummary,
   TripPhoto,
   TripNote,
   TripExpense,
@@ -368,6 +371,55 @@ export async function addTripExpense(
 
 export async function deleteTripExpense(tripId: string, expenseId: string): Promise<void> {
   await apiClient.delete(`/api/library/trips/${tripId}/expenses/${expenseId}`)
+}
+
+// 广场（2.5 一期）：实时引用式分享
+export async function createPlazaPost(tripId: string, hideBudget: boolean): Promise<PlazaPostSummary> {
+  const response = await apiClient.post<PlazaPostSummary>('/api/plaza/posts', { trip_id: tripId, hide_budget: hideBudget })
+  return response.data
+}
+
+export async function getTripPlazaPost(tripId: string): Promise<PlazaPostSummary | null> {
+  const response = await apiClient.get<PlazaPostSummary | null>(`/api/plaza/trips/${tripId}/post`)
+  return response.data
+}
+
+// 分享者给某个景点写一句话（可选）；传空字符串即删除
+export async function setPlazaNote(postId: string, attraction: string, text: string): Promise<Record<string, string>> {
+  const response = await apiClient.put<{ notes: Record<string, string> }>(`/api/plaza/posts/${postId}/notes`, { attraction, text })
+  return response.data.notes
+}
+
+export async function deletePlazaPost(postId: string): Promise<void> {
+  await apiClient.delete(`/api/plaza/posts/${postId}`)
+}
+
+// 广场列表（公开，匿名可浏览）
+export async function listPlazaPosts(sort: 'latest' | 'heat' = 'latest', offset = 0, limit = 12): Promise<PlazaFeedResponse> {
+  const response = await apiClient.get<PlazaFeedResponse>('/api/plaza/posts', { params: { sort, offset, limit } })
+  return response.data
+}
+
+// 广场互动：点赞/收藏是切换语义，复制生成自己的行程
+export async function togglePlazaLike(postId: string): Promise<{ active: boolean; count: number }> {
+  const response = await apiClient.post<{ active: boolean; count: number }>(`/api/plaza/posts/${postId}/like`)
+  return response.data
+}
+
+export async function togglePlazaFavorite(postId: string): Promise<{ active: boolean; count: number }> {
+  const response = await apiClient.post<{ active: boolean; count: number }>(`/api/plaza/posts/${postId}/favorite`)
+  return response.data
+}
+
+// 我的收藏（只读引用）：收藏的帖子随作者更新而更新
+export async function listFavoritePosts(offset = 0, limit = 12): Promise<PlazaFeedResponse> {
+  const response = await apiClient.get<PlazaFeedResponse>('/api/plaza/favorites', { params: { offset, limit } })
+  return response.data
+}
+
+export async function getPlazaPost(slug: string): Promise<PlazaPostDetail> {
+  const response = await apiClient.get<PlazaPostDetail>(`/api/plaza/posts/${slug}`)
+  return response.data
 }
 
 export async function getSavedTrip(tripId: string): Promise<SavedTripDetail> {

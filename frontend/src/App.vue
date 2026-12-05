@@ -11,7 +11,7 @@
         <router-link to="/">首页</router-link>
         <router-link to="/guide">攻略导入</router-link>
         <router-link to="/trips">我的行程</router-link>
-        <router-link to="/conversations">历史对话</router-link>
+        <router-link to="/plaza">广场</router-link>
         <router-link to="/memories">旅行偏好</router-link>
         <router-link to="/memories/layers">我的记忆</router-link>
       </nav>

@@ -36,6 +36,9 @@ os.environ["EMBEDDING_ENABLED"] = "false"
 # （曾导致 research_fanout 的天气分支被缓存跳过）。需要缓存语义的测试自行开启。
 os.environ["PLAN_CACHE_ENABLED"] = "false"
 
+# 测试禁用景点实拍图拉取（分享页会批量取图）：真正测取图逻辑的用例自行开启并 mock 图源
+os.environ["ATTRACTION_IMAGE_ENABLED"] = "false"
+
 
 def use_temp_db(testcase):
     """把 application_database 指到临时库并在测试结束销毁（防污染真实 dev DB）。"""

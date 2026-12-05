@@ -54,7 +54,10 @@ def create_trip(payload: SavedTripCreate, request: Request):
 
 @router.get("/trips", response_model=list[SavedTripSummary])
 def list_trips(request: Request):
-    return trip_store_service.list_trips(owner_id=current_user(request)["id"])
+    trips = trip_store_service.list_trips(owner_id=current_user(request)["id"])
+    # 封面取第一个带图的景点（规划本身不带图，按需解析并缓存）
+    from ...services.trip_cover_service import trip_cover_service
+    return trip_cover_service.attach(trips)
 
 
 @router.get("/trips/{trip_id}", response_model=SavedTripDetail)

@@ -23,6 +23,7 @@
           <button class="nav-ghost" :disabled="manualPreviewLoading" @click="cancelEdit">取消</button>
         </template>
         <button class="nav-ghost assistant-nav" :disabled="assistantUnavailable" @click="openTripAssistant()"><ResultIcon name="chat" /><span>{{ assistantOpening ? '正在保存…' : savedTrip ? '行程对话' : '保存并对话' }}</span></button>
+        <ShareToPlaza v-if="savedTrip" :trip="savedTrip" />
         <a-dropdown :trigger="['click']">
           <template #overlay>
             <a-menu class="result-tools-menu">
@@ -487,6 +488,7 @@ import PlacePicker from '@/components/PlacePicker.vue'
 import type { PlaceResult } from '@/components/PlacePicker.vue'
 import TripLifecycleCard from '@/components/TripLifecycleCard.vue'
 import TripJournalEntry from '@/components/TripJournalEntry.vue'
+import ShareToPlaza from '@/components/ShareToPlaza.vue'
 import TripAssistant from './TripAssistant.vue'
 import StayReference from '@/components/StayReference.vue'
 import type { CoverflowItem } from '@/components/CoverflowGallery.vue'
