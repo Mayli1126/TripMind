@@ -17,6 +17,7 @@ from .amap_service import AmapService
 from .baidu_search_service import BaiduSearchService, SearchUnavailable
 from .candidate_pool_service import normalize_name
 from .day_pipeline_service import build_day_capacities
+from .text_clean import clean_reason
 
 
 class TourismResearchError(RuntimeError):
@@ -187,7 +188,7 @@ def research_tourism(request, search=None, amap=None, *, supplement_context=None
                 suitable_time=proposal.suitable_time if proposal.suitable_time in {"day","evening","night","any","unknown"} else "unknown",
                 suggested_duration_minutes=proposal.duration_minutes,
                 source_refs=([source["url"]] if source and source.get("url") else [])+["amap:"+poi.id],
-                recommendation_reasons=[proposal.reason,"资料依据："+evidence] if source else
+                recommendation_reasons=[proposal.reason,"资料依据："+clean_reason(evidence)] if source else
                     ["AI推荐理由（待核实）："+proposal.reason,"地图身份待Planner选择，网页推荐依据不足"],
                 warnings=[] if source else ["网页推荐依据待核实"],match_evidence=decision,
                 parent_poi_id=poi.parent_poi_id,confidence=.7,user_choice="optional",fact_status="verified"))

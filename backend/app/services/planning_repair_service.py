@@ -75,7 +75,8 @@ def key_point_summary(attraction, candidates_by_poi: dict) -> str:
     if candidate and candidate.recommendation_reasons:
         reason = (candidate.recommendation_reasons[0] or "").strip()
         if reason and not reason.startswith("资料依据："):
-            return reason
+            from .text_clean import clean_reason
+            return clean_reason(reason)
     desc = (attraction.description or "").strip()
     if "资料依据：" in desc:
         head = desc.split("资料依据：", 1)[0].strip("；;，, \n")

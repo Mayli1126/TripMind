@@ -48,8 +48,11 @@ def apply_internal_visit(attraction, slot, candidates, standalone_ids):
         details.append("AI游玩建议：" + slot.internal_visit_suggestions)
     if details:
         # 用独立段落更新，修复时替换旧建议，避免连续修改后介绍反复追加。
-        attraction.description = attraction.description.split("\n\n【内部游玩推荐】", 1)[0]
-        attraction.description += "\n\n【内部游玩推荐】" + "；".join(details) + "。已包含在该景区建议游玩时长内。"
+        # 句末标点先归一，否则会出现"…小吃。。已包含在…"这种双句号。
+        cleaned = [detail.strip().rstrip("。；;，, ") for detail in details if detail.strip()]
+        attraction.description = attraction.description.split("\n\n【内部游玩推荐】", 1)[0].rstrip("。；; ")
+        attraction.description += ("\n\n【内部游玩推荐】" + "；".join(cleaned)
+                                   + "。已包含在该景区建议游玩时长内。")
 
 
 class ArrangementDay(BaseModel):

@@ -184,9 +184,15 @@ def candidate_to_attraction(candidate: CandidatePlace, duration_minutes: int | N
     """已核验候选直接物化，不再搜索或让模型生成坐标。"""
     if not candidate.is_usable_for_routing():
         raise ValueError("候选尚未完成地点核验")
+    # 介绍是给用户看的：只放推荐理由，网页原文（"资料依据："）不进卡片——
+    # 出处仍然保留在 match_evidence 和 recommendation_sources 里，来源区能查。
+    from .text_clean import clean_description, clean_reason
+    reasons = [clean_reason(reason) for reason in candidate.recommendation_reasons]
+    primary = [reason for reason in reasons if reason and not reason.startswith("资料依据：")]
+    description = clean_description("；".join(primary[:2])) or clean_description(reasons[0] if reasons else "")
     return Attraction(name=candidate.canonical_name, address=candidate.address, location=candidate.location,
         visit_duration=duration_minutes if duration_minutes is not None else candidate.suggested_duration_minutes,
-        description="；".join(candidate.recommendation_reasons[:2]) or "来自核验候选",
+        description=description or "来自核验候选",
         category=candidate.category, poi_id=candidate.poi_id,
         suitable_time=candidate.suitable_time,
         match_evidence=candidate.match_evidence, parent_poi_id=candidate.parent_poi_id,
