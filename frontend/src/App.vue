@@ -14,7 +14,6 @@
         <router-link to="/conversations">历史对话</router-link>
         <router-link to="/memories">旅行偏好</router-link>
         <router-link to="/memories/layers">我的记忆</router-link>
-        <a href="/#planner">开始规划</a>
       </nav>
 
       <div v-if="authState.user" class="account-menu"><router-link v-if="authState.user.role === 'admin'" to="/admin">管理中心</router-link><span>{{ authState.user.username }}</span><button @click="logout" :disabled="loggingOut">退出</button></div>

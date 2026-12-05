@@ -50,6 +50,7 @@
     </nav>
     <!-- 行程生命周期卡（4b）：拍板与成行回访 -->
     <TripLifecycleCard v-if="savedTrip" :trip="savedTrip" @changed="onLifecycleChanged" />
+    <TripJournalEntry v-if="savedTrip && ['committed','completed'].includes(savedTrip.trip_status || '')" :trip="savedTrip" />
 
     <!-- 诊断警告保留在后端数据中，结果页只展示游玩内容。 -->
     <div v-if="tripPlan" class="content-wrapper">
@@ -485,6 +486,7 @@ import ResultIcon from '@/components/ResultIcon.vue'
 import PlacePicker from '@/components/PlacePicker.vue'
 import type { PlaceResult } from '@/components/PlacePicker.vue'
 import TripLifecycleCard from '@/components/TripLifecycleCard.vue'
+import TripJournalEntry from '@/components/TripJournalEntry.vue'
 import TripAssistant from './TripAssistant.vue'
 import StayReference from '@/components/StayReference.vue'
 import type { CoverflowItem } from '@/components/CoverflowGallery.vue'

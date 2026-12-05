@@ -175,7 +175,10 @@ const router = useRouter()
 const tripId = String(route.params.id)
 
 const trip = ref<SavedTripDetail | null>(null)
-const tab = ref<'notes' | 'expenses' | 'photos'>('photos')
+const initialTab = String(route.query.tab || '')
+const tab = ref<'notes' | 'expenses' | 'photos'>(
+  initialTab === 'notes' || initialTab === 'expenses' ? initialTab : 'photos'
+)
 const photos = ref<TripPhoto[]>([])
 const notes = ref<TripNote[]>([])
 const summary = ref<TripExpenseSummary | null>(null)
