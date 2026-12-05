@@ -42,6 +42,11 @@ const router = createRouter({
       component: () => import('./views/Result.vue')
     },
     {
+      path: '/trips/:id/memory',
+      name: 'TripMemory',
+      component: () => import('./views/TripMemory.vue')
+    },
+    {
       path: '/trips/:id/today',
       name: 'TodayPlan',
       component: () => import('./views/TodayPlan.vue')

@@ -783,3 +783,50 @@ class TripProgressResponse(BaseModel):
 from .candidate import CandidatePlace  # noqa: E402
 
 TripRequest.model_rebuild()
+
+
+# ---- 旅行手账（2.4）：相册 / 便签 / 花销 ----
+
+class TripPhotoOut(BaseModel):
+    id: str
+    url: str = Field(description="照片文件访问地址")
+    created_at: int
+
+
+class TripNoteCreate(BaseModel):
+    content: str = Field(min_length=1, max_length=500)
+
+
+class TripNoteUpdate(BaseModel):
+    content: str = Field(min_length=1, max_length=500)
+
+
+class TripNoteOut(BaseModel):
+    id: str
+    content: str
+    created_at: int
+    updated_at: int
+
+
+class TripExpenseCreate(BaseModel):
+    amount: int = Field(gt=0, le=10_000_000, description="整数元")
+    category: Literal["餐饮", "交通", "住宿", "购物", "门票", "娱乐", "出行", "其他"]
+    note: str = Field(default="", max_length=100)
+    spent_at: Optional[int] = Field(default=None, description="花销时间（epoch 秒），缺省为当前")
+
+
+class TripExpenseOut(BaseModel):
+    id: str
+    amount: int
+    category: str
+    note: str
+    spent_at: int
+    created_at: int
+
+
+class TripExpenseSummary(BaseModel):
+    items: List[TripExpenseOut]
+    total: int
+    by_category: Dict[str, int]
+    budget_total: Optional[int] = None
+    diff: Optional[int] = None

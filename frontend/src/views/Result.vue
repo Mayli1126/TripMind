@@ -29,6 +29,7 @@
               <a-menu-item key="revise" :disabled="assistantUnavailable" @click="openRevisionDrawer">用文字修改行程</a-menu-item>
               <a-menu-item v-if="savedTrip" key="refresh" :disabled="editMode || revisionLoading || !!pendingRevision || refreshingAdvisories" @click="refreshAdvisories">{{ refreshingAdvisories ? '正在核实…' : '核实开放与预约' }}</a-menu-item>
               <a-menu-item v-if="savedTrip" key="today" @click="router.push(`/trips/${savedTrip.id}/today`)">旅行计划表</a-menu-item>
+              <a-menu-item v-if="savedTrip && ['committed','completed'].includes(savedTrip.trip_status || '')" key="memory" @click="router.push(`/trips/${savedTrip.id}/memory`)">旅行手账 · 相册便签账本</a-menu-item>
               <a-menu-item v-if="savedTrip" key="history" :disabled="assistantUnavailable" @click="historyOpen = true">历史版本 · {{ savedTrip.versions.length }}</a-menu-item>
             </a-menu>
           </template>

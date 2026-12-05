@@ -12,6 +12,11 @@ import type {
   SavedTripDetail,
   SavedTripSummary,
   MemoryLayersResponse,
+  TripPhoto,
+  TripNote,
+  TripExpense,
+  TripExpenseSummary,
+  ExpenseCategory,
   UserPreferences,
   TripProgressResponse,
   WaitingInputPayload
@@ -308,6 +313,61 @@ export async function listMemoryLayers(): Promise<MemoryLayersResponse> {
 
 export async function deleteMemoryLayer(entryId: string): Promise<void> {
   await apiClient.delete(`/api/library/memories/layers/${entryId}`)
+}
+
+// 旅行手账（2.4）：相册 / 便签 / 花销
+export async function listTripPhotos(tripId: string): Promise<TripPhoto[]> {
+  const response = await apiClient.get<TripPhoto[]>(`/api/library/trips/${tripId}/photos`)
+  return response.data
+}
+
+export async function uploadTripPhoto(tripId: string, file: File): Promise<TripPhoto> {
+  const form = new FormData()
+  form.append('file', file)
+  const response = await apiClient.post<TripPhoto>(`/api/library/trips/${tripId}/photos`, form, {
+    headers: { 'Content-Type': 'multipart/form-data' }
+  })
+  return response.data
+}
+
+export async function deleteTripPhoto(tripId: string, photoId: string): Promise<void> {
+  await apiClient.delete(`/api/library/trips/${tripId}/photos/${photoId}`)
+}
+
+export async function listTripNotes(tripId: string): Promise<TripNote[]> {
+  const response = await apiClient.get<TripNote[]>(`/api/library/trips/${tripId}/notes`)
+  return response.data
+}
+
+export async function addTripNote(tripId: string, content: string): Promise<TripNote> {
+  const response = await apiClient.post<TripNote>(`/api/library/trips/${tripId}/notes`, { content })
+  return response.data
+}
+
+export async function updateTripNote(tripId: string, noteId: string, content: string): Promise<TripNote> {
+  const response = await apiClient.patch<TripNote>(`/api/library/trips/${tripId}/notes/${noteId}`, { content })
+  return response.data
+}
+
+export async function deleteTripNote(tripId: string, noteId: string): Promise<void> {
+  await apiClient.delete(`/api/library/trips/${tripId}/notes/${noteId}`)
+}
+
+export async function listTripExpenses(tripId: string): Promise<TripExpenseSummary> {
+  const response = await apiClient.get<TripExpenseSummary>(`/api/library/trips/${tripId}/expenses`)
+  return response.data
+}
+
+export async function addTripExpense(
+  tripId: string,
+  payload: { amount: number; category: ExpenseCategory; note: string; spent_at?: number }
+): Promise<TripExpense> {
+  const response = await apiClient.post<TripExpense>(`/api/library/trips/${tripId}/expenses`, payload)
+  return response.data
+}
+
+export async function deleteTripExpense(tripId: string, expenseId: string): Promise<void> {
+  await apiClient.delete(`/api/library/trips/${tripId}/expenses/${expenseId}`)
 }
 
 export async function getSavedTrip(tripId: string): Promise<SavedTripDetail> {

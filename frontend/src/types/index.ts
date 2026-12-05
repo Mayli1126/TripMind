@@ -520,3 +520,38 @@ export interface GuideSourcePayload {
   title?: string
   city?: string
 }
+
+
+// ---- 旅行手账（2.4）：相册 / 便签 / 花销 ----
+
+export interface TripPhoto {
+  id: string
+  url: string
+  created_at: number
+}
+
+export interface TripNote {
+  id: string
+  content: string
+  created_at: number
+  updated_at: number
+}
+
+export type ExpenseCategory = '餐饮' | '交通' | '住宿' | '购物' | '门票' | '娱乐' | '出行' | '其他'
+
+export interface TripExpense {
+  id: string
+  amount: number
+  category: ExpenseCategory
+  note: string
+  spent_at: number
+  created_at: number
+}
+
+export interface TripExpenseSummary {
+  items: TripExpense[]
+  total: number
+  by_category: Record<string, number>
+  budget_total: number | null
+  diff: number | null
+}

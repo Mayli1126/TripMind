@@ -41,6 +41,7 @@
               </div>
             </div>
           </router-link>
+          <router-link v-if="['committed','completed'].includes(trip.trip_status || '')" class="assistant-link" :to="`/trips/${trip.id}/memory`">📔 旅行手账 · 相册便签账本 →</router-link>
           <router-link class="assistant-link" :to="`/trips/${trip.id}/assistant`">✦ 问这份行程 / 对话修改 →</router-link>
           <button class="delete-button" aria-label="删除行程" @click="removeTrip(trip.id, trip.title)">删除</button>
         </article>

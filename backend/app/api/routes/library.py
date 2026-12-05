@@ -1,6 +1,6 @@
 """个人行程库接口。"""
 
-from fastapi import APIRouter, HTTPException, Request, Response, status
+from fastapi import APIRouter, File, HTTPException, Request, Response, UploadFile, status
 from ..auth import current_user
 from ...services.auth_service import auth_service
 
@@ -14,13 +14,18 @@ from ...models.schemas import (
     UserPreferences,
 )
 from ...services.trip_store_service import trip_store_service
+from ...services.trip_memory_service import TripMemoryService
+
+_trip_memory = TripMemoryService()
 from ...models.trip_assistant import AssistantRequest, AssistantResponse, AssistantRevisionRequest
 from ...models.schemas import PlanningJobResponse
 from ...services.trip_assistant_service import answer_trip
 from ...services.planning_application_service import submit_saved_revision
 from ...services.quota_service import enforce_planning_quota
 from ...models.patch import ManualRevisionRequest
-from ...models.schemas import TripFeedbackRequest
+from ...models.schemas import (TripExpenseCreate, TripExpenseOut, TripExpenseSummary,
+                               TripFeedbackRequest, TripNoteCreate, TripNoteOut,
+                               TripNoteUpdate, TripPhotoOut)
 from ...models.schemas import TripPlan
 
 router = APIRouter(prefix="/library", tags=["个人行程库"])
@@ -222,3 +227,119 @@ def update_trip_progress(trip_id: str, item_key: str, payload: TripProgressUpdat
         raise HTTPException(status_code=404, detail="行程不存在") from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+# ---- 旅行手账（2.4）：相册 / 便签 / 花销计算器 ----
+# 定位：已拍板落地的行程才可写；事实全部来自用户输入，系统只提供计划骨架。
+
+def _photo_payload(trip_id: str, photo: dict) -> dict:
+    return {"id": photo["id"], "created_at": photo["created_at"],
+            "url": f"/api/library/trips/{trip_id}/photos/{photo['id']}/file"}
+
+
+@router.post("/trips/{trip_id}/photos", response_model=TripPhotoOut)
+async def upload_trip_photo(trip_id: str, request: Request, file: UploadFile = File(...)):
+    data = await file.read()
+    try:
+        photo = _trip_memory.add_photo(trip_id, current_user(request)["id"],
+                                       file.filename or "", data)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="行程不存在") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _photo_payload(trip_id, photo)
+
+
+@router.get("/trips/{trip_id}/photos", response_model=list[TripPhotoOut])
+def list_trip_photos(trip_id: str, request: Request):
+    try:
+        photos = _trip_memory.photos(trip_id, current_user(request)["id"])
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="行程不存在") from exc
+    return [_photo_payload(trip_id, p) for p in photos]
+
+
+@router.get("/trips/{trip_id}/photos/{photo_id}/file")
+def get_trip_photo_file(trip_id: str, photo_id: str, request: Request):
+    from fastapi.responses import FileResponse
+    try:
+        path, media_type = _trip_memory.photo_file(trip_id, current_user(request)["id"], photo_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="照片不存在") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=404, detail="照片不存在") from exc
+    return FileResponse(path, media_type=media_type)
+
+
+@router.delete("/trips/{trip_id}/photos/{photo_id}", status_code=204)
+def delete_trip_photo(trip_id: str, photo_id: str, request: Request):
+    try:
+        _trip_memory.delete_photo(trip_id, current_user(request)["id"], photo_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="照片不存在") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/trips/{trip_id}/notes", response_model=TripNoteOut)
+def add_trip_note(trip_id: str, payload: TripNoteCreate, request: Request):
+    try:
+        return _trip_memory.add_note(trip_id, current_user(request)["id"], payload.content)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="行程不存在") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/trips/{trip_id}/notes", response_model=list[TripNoteOut])
+def list_trip_notes(trip_id: str, request: Request):
+    try:
+        return _trip_memory.notes(trip_id, current_user(request)["id"])
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="行程不存在") from exc
+
+
+@router.patch("/trips/{trip_id}/notes/{note_id}", response_model=TripNoteOut)
+def update_trip_note(trip_id: str, note_id: str, payload: TripNoteUpdate, request: Request):
+    try:
+        return _trip_memory.update_note(trip_id, current_user(request)["id"], note_id, payload.content)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="便签不存在") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/trips/{trip_id}/notes/{note_id}", status_code=204)
+def delete_trip_note(trip_id: str, note_id: str, request: Request):
+    try:
+        _trip_memory.delete_note(trip_id, current_user(request)["id"], note_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="便签不存在") from exc
+
+
+@router.post("/trips/{trip_id}/expenses", response_model=TripExpenseOut)
+def add_trip_expense(trip_id: str, payload: TripExpenseCreate, request: Request):
+    try:
+        return _trip_memory.add_expense(
+            trip_id, current_user(request)["id"], amount=payload.amount,
+            category=payload.category, note=payload.note, spent_at=payload.spent_at)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="行程不存在") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/trips/{trip_id}/expenses", response_model=TripExpenseSummary)
+def trip_expense_summary(trip_id: str, request: Request):
+    try:
+        return _trip_memory.expense_summary(trip_id, current_user(request)["id"])
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="行程不存在") from exc
+
+
+@router.delete("/trips/{trip_id}/expenses/{expense_id}", status_code=204)
+def delete_trip_expense(trip_id: str, expense_id: str, request: Request):
+    try:
+        _trip_memory.delete_expense(trip_id, current_user(request)["id"], expense_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="记录不存在") from exc
