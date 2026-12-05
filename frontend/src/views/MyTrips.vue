@@ -85,6 +85,11 @@
             <button class="delete-button" aria-label="取消收藏" @click="removeFavorite(item)">取消收藏</button>
           </article>
         </div>
+        <div v-if="favorites.length && favoritesHasMore" class="favorites-more">
+          <button :disabled="favoritesMoreLoading" @click="loadMoreFavorites">
+            {{ favoritesMoreLoading ? '正在加载…' : '看更多收藏' }}
+          </button>
+        </div>
       </template>
     </section>
   </div>
@@ -104,17 +109,36 @@ const trips = ref<SavedTripSummary[]>([])
 const tab = ref<'trips' | 'favorites'>('trips')
 const favorites = ref<PlazaFeedItem[]>([])
 const favoritesLoading = ref(false)
+const favoritesMoreLoading = ref(false)
+const favoritesHasMore = ref(false)
 let favoritesLoaded = false
+const FAVORITES_PAGE = 24
 
 const loadFavorites = async () => {
   favoritesLoading.value = true
   try {
-    favorites.value = (await listFavoritePosts(0, 48)).items
+    const response = await listFavoritePosts(0, FAVORITES_PAGE)
+    favorites.value = response.items
+    favoritesHasMore.value = response.has_more
     favoritesLoaded = true
   } catch {
     message.error('收藏加载失败，请稍后重试')
   } finally {
     favoritesLoading.value = false
+  }
+}
+
+// 收藏多了不一次拉完：后端已支持 offset，这里按页追加
+const loadMoreFavorites = async () => {
+  favoritesMoreLoading.value = true
+  try {
+    const response = await listFavoritePosts(favorites.value.length, FAVORITES_PAGE)
+    favorites.value = [...favorites.value, ...response.items]
+    favoritesHasMore.value = response.has_more
+  } catch {
+    message.error('加载更多收藏失败，请稍后重试')
+  } finally {
+    favoritesMoreLoading.value = false
   }
 }
 
@@ -200,6 +224,10 @@ h1 { margin: 10px 0 8px; font-size: clamp(38px, 5vw, 58px); letter-spacing: -2px
 .favorite-note { padding: 0 20px 10px; color: #9aa7b8; font-size: 12px; }
 .trip-content { max-width: 1236px; margin: 0 auto; padding: 44px 28px 80px; }
 .trip-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 22px; }
+.favorites-more { display: flex; justify-content: center; margin-top: 26px; }
+.favorites-more button { border: 1px solid #dbe7ec; background: #fff; color: #4f7c8b; border-radius: 20px; padding: 10px 22px; font-size: 13px; cursor: pointer; }
+.favorites-more button:hover { border-color: #9fc6d1; color: #2f6b7c; }
+.favorites-more button:disabled { opacity: .55; cursor: default; }
 .trip-card { position: relative; overflow: hidden; border: 1px solid #e3e9f0; border-radius: 18px; background: white; box-shadow: 0 14px 34px rgba(30,47,72,.07); transition: transform .2s ease, box-shadow .2s ease; }
 .trip-card:hover { transform: translateY(-4px); box-shadow: 0 20px 45px rgba(30,47,72,.12); }
 .trip-link { color: inherit; text-decoration: none; }

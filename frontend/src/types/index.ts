@@ -567,6 +567,8 @@ export interface PlazaPostSummary {
   status: string
   created_at: number
   url: string
+  // 对外分享用带 og 标签的壳页；站内跳转仍用 url
+  share_url?: string
 }
 
 export interface PlazaPostDetail {
@@ -591,6 +593,8 @@ export interface PlazaPostDetail {
   created_at: number
   author: string
   is_owner: boolean
+  url?: string
+  share_url?: string
 }
 
 export interface PlazaFeedItem {
@@ -609,6 +613,7 @@ export interface PlazaFeedItem {
   created_at: number
   author: string
   url: string
+  share_url?: string
 }
 
 export interface PlazaFeedResponse {

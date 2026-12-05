@@ -52,7 +52,8 @@ const open = ref(false)
 const busy = ref(false)
 const hideBudget = ref(true)
 
-const shareUrl = (item: PlazaPostSummary) => `${window.location.origin}${item.url}`
+// 复制给外部用带 og 标签的壳页（微信/微博能显示封面和标题）；壳页会自动跳回详情页
+const shareUrl = (item: PlazaPostSummary) => `${window.location.origin}${item.share_url || item.url}`
 
 onMounted(async () => {
   try {

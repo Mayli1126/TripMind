@@ -16,6 +16,11 @@ export default defineConfig({
       '/api': {
         target: 'http://localhost:8000',
         changeOrigin: true
+      },
+      // 分享页 og 壳（部署由 nginx 代理，开发时同样转给后端，链接才不会 404）
+      '/share': {
+        target: 'http://localhost:8000',
+        changeOrigin: true
       }
     }
   }

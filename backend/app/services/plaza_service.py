@@ -13,8 +13,18 @@ import secrets
 import time
 from pathlib import Path
 
-from ..infrastructure.database import application_database, connection
+from ..infrastructure.database import application_database, connect, connection, transaction
 from . import trip_media_service
+
+# 热度衰减：互动量 / (发布小时数 + 2)^1.5。
+# SQLite 默认没编译数学函数（power/sqrt 都不可用），所以注册成 Python 函数；
+# 只在这个服务的连接上注册，不改全局连接层。
+HEAT_HALF_LIFE_BASE_HOURS = 2.0
+
+
+def heat_score(like_count: int, fav_count: int, created_at: int, now: int) -> float:
+    hours = max(0.0, (now - created_at) / 3600.0)
+    return (like_count * 3 + fav_count * 5) / ((hours + HEAT_HALF_LIFE_BASE_HOURS) ** 1.5)
 
 
 class PlazaService:
@@ -23,7 +33,11 @@ class PlazaService:
         self._initialize()
 
     def _conn(self):
-        return connection(self._database or application_database.path)
+        # 每次连接注册一次热度函数：连接是短事务，开销可忽略；
+        # 不改 infrastructure/database.py，避免给所有业务强加依赖。
+        db = connect(self._database or application_database.path)
+        db.create_function("plaza_heat", 4, heat_score, deterministic=True)
+        return transaction(db)
 
     def _initialize(self) -> None:
         with self._conn() as db:
@@ -219,6 +233,7 @@ class PlazaService:
             "author": author["username"] if author else "旅行者",
             "is_owner": bool(viewer_id and viewer_id == post["owner_id"]),
             "viewer_liked": viewer_liked, "viewer_faved": viewer_faved,
+            "url": f"/plaza/s/{post['slug']}", "share_url": f"/share/p/{post['slug']}",
         }
 
     def cover_file(self, slug: str) -> tuple[Path, str]:
@@ -322,13 +337,15 @@ class PlazaService:
     def list_posts(self, sort: str = "latest", limit: int = 24, offset: int = 0) -> dict:
         """广场列表：只列可见分享，源行程已删的自动不出现（INNER JOIN）。
 
-        排序：latest = 发布时间倒序；heat = 赞*3+藏*5+复制*8 倒序（本期计数
-        尚未产生互动，heat 会退化为同分，属预期）。分页用 offset——广场
-        体量小，深翻页风险可忽略。
+        排序：latest = 发布时间倒序；heat = 互动量按发布时长衰减
+        （赞*3+藏*5 除以 (小时+2)^1.5）——不加衰减的话老帖会永远压住新帖。
+        分页用 offset——广场体量小，深翻页风险可忽略。
         """
-        order = ("created_at DESC, id DESC"
-                 if sort != "heat"
-                 else "(like_count*3 + fav_count*5) DESC, created_at DESC")
+        if sort != "heat":
+            order = "p.created_at DESC, p.id DESC"
+        else:
+            order = (f"plaza_heat(p.like_count, p.fav_count, p.created_at, {int(time.time())}) DESC, "
+                     "p.created_at DESC, p.id DESC")
         with self._conn() as db:
             rows = db.execute(
                 "SELECT p.*, t.title, t.request_json, v.plan_json, u.username, "
@@ -359,6 +376,8 @@ class PlazaService:
             "copy_count": row["copy_count"], "created_at": row["created_at"],
             "author": row["username"] or "旅行者",
             "url": f"/plaza/s/{row['slug']}",
+            # 对外分享用带 og 标签的壳页（同源，nginx 转给后端）；站内跳转仍用 SPA 的 url。
+            "share_url": f"/share/p/{row['slug']}",
         }
 
     # ---- 互动：点赞 / 收藏 / 复制 ----
@@ -393,7 +412,8 @@ class PlazaService:
         return {"id": row["id"], "trip_id": row["trip_id"], "slug": row["slug"],
                 "hide_budget": bool(row["hide_budget"]), "status": row["status"],
                 "created_at": row["created_at"],
-                "url": f"/plaza/s/{row['slug']}"}
+                "url": f"/plaza/s/{row['slug']}",
+                "share_url": f"/share/p/{row['slug']}"}
 
 
 plaza_service = PlazaService()

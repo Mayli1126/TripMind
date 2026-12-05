@@ -13,6 +13,7 @@ from .routes import auth
 from .routes import conversations
 from .routes import plaza
 from .routes import admin_llm
+from .routes import share
 from ..services.runtime_service import runtime_status, warmup_planning_runtime
 from ..infrastructure.applog import get_logger
 
@@ -55,6 +56,8 @@ app.include_router(conversations.router, prefix="/api")
 app.include_router(plaza.router, prefix="/api")
 app.include_router(auth.admin_router, prefix="/api")
 app.include_router(admin_llm.router, prefix="/api")
+# 分享页 HTML 壳不在 /api 下：爬虫要拿同源 HTML 才读得到 og 标签。
+app.include_router(share.router)
 
 
 @app.on_event("startup")

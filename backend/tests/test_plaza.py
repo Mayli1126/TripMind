@@ -2,6 +2,7 @@
 import io
 import os
 import tempfile
+import time
 import unittest
 from copy import deepcopy
 from pathlib import Path
@@ -457,3 +458,126 @@ class PlazaFavoriteListTests(unittest.TestCase):
     def test_other_users_do_not_see_my_favorites(self):
         self.plaza.toggle_favorite(self.post["id"], "viewer-1")
         self.assertEqual(self.plaza.list_favorites("viewer-2")["items"], [])
+
+
+class PlazaHeatAndShareLinkTests(unittest.TestCase):
+    """收尾小项：热度时间衰减、对外分享壳页（og 标签）、收藏分页。"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.db = Path(self.temp.name) / "heat.db"
+        patcher = mock.patch.dict(os.environ, {"UPLOAD_ROOT": str(Path(self.temp.name) / "up")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        from app.infrastructure.database import application_database
+        db_patcher = mock.patch.object(application_database, "path", self.db)
+        db_patcher.start()
+        self.addCleanup(db_patcher.stop)
+        auth_service.initialize()
+        self.trips = TripStoreService(self.db)
+        self.plaza = PlazaService(self.db)
+        self.trip_ids = []
+        for _ in range(3):
+            trip = self.trips.create_trip(SavedTripCreate(request=_request(), plan=_plan()),
+                                          owner_id="owner-1")
+            self.trips.commit_trip(trip.id)
+            self.trip_ids.append(trip.id)
+
+    def _post_with(self, trip_id, *, likes, favs, age_hours):
+        post = self.plaza.create_post(trip_id, "owner-1")
+        import sqlite3
+        db = sqlite3.connect(self.db)
+        try:
+            db.execute("UPDATE plaza_posts SET like_count=?, fav_count=?, created_at=? WHERE id=?",
+                       (likes, favs, int(time.time()) - int(age_hours * 3600), post["id"]))
+            db.commit()
+        finally:
+            db.close()
+        return post
+
+    def test_heat_decays_with_age(self):
+        """老帖攒了很多赞也会被新帖超过——这正是加衰减的目的。"""
+        old = self._post_with(self.trip_ids[0], likes=40, favs=10, age_hours=240)
+        fresh = self._post_with(self.trip_ids[1], likes=3, favs=1, age_hours=1)
+        items = self.plaza.list_posts(sort="heat")["items"]
+        self.assertEqual([item["id"] for item in items], [fresh["id"], old["id"]])
+        latest = self.plaza.list_posts(sort="latest")["items"]
+        self.assertEqual([item["id"] for item in latest], [fresh["id"], old["id"]],
+                         "latest 仍按发布时间，不受热度影响")
+
+    def test_heat_ranks_engagement_when_same_age(self):
+        hot = self._post_with(self.trip_ids[0], likes=9, favs=3, age_hours=5)
+        cold = self._post_with(self.trip_ids[1], likes=1, favs=0, age_hours=5)
+        items = self.plaza.list_posts(sort="heat")["items"]
+        self.assertEqual([item["id"] for item in items], [hot["id"], cold["id"]])
+
+    def test_heat_score_is_monotonic_in_engagement(self):
+        from app.services.plaza_service import heat_score
+        now = int(time.time())
+        self.assertGreater(heat_score(10, 0, now, now), heat_score(0, 0, now, now))
+        self.assertGreater(heat_score(0, 2, now, now), heat_score(1, 0, now, now),
+                           "收藏权重高于点赞")
+        self.assertGreater(heat_score(5, 0, now, now), heat_score(5, 0, now - 48 * 3600, now))
+
+    def test_share_url_points_at_og_shell_not_spa(self):
+        post = self.plaza.create_post(self.trip_ids[0], "owner-1")
+        self.assertEqual(post["share_url"], f"/share/p/{post['slug']}")
+        self.assertEqual(post["url"], f"/plaza/s/{post['slug']}")
+        item = self.plaza.list_posts()["items"][0]
+        self.assertEqual(item["share_url"], f"/share/p/{post['slug']}")
+        detail = self.plaza.get_detail(post["slug"])
+        self.assertEqual(detail["share_url"], f"/share/p/{post['slug']}")
+
+    def test_share_shell_has_open_graph_tags(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from app.api.routes import share
+        from app.services import plaza_service as plaza_module
+
+        post = self.plaza.create_post(self.trip_ids[0], "owner-1")
+        app = FastAPI()
+        app.include_router(share.router)
+        with mock.patch.object(plaza_module, "plaza_service", self.plaza):
+            client = TestClient(app)
+            try:
+                response = client.get(f"/share/p/{post['slug']}",
+                                      headers={"host": "trip.example.com", "x-forwarded-proto": "https"})
+            finally:
+                client.close()
+        self.assertEqual(response.status_code, 200)
+        body = response.text
+        self.assertIn('property="og:title"', body)
+        self.assertIn('property="og:description"', body)
+        self.assertIn(f'https://trip.example.com/share/p/{post["slug"]}', body)
+        self.assertIn(f'location.replace("/plaza/s/{post["slug"]}")', body,
+                      "人类浏览器要跳回 SPA 详情页")
+
+    def test_share_shell_404_after_stop(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from app.api.routes import share
+        from app.services import plaza_service as plaza_module
+
+        post = self.plaza.create_post(self.trip_ids[0], "owner-1")
+        self.plaza.delete_post(post["id"], "owner-1")
+        app = FastAPI()
+        app.include_router(share.router)
+        with mock.patch.object(plaza_module, "plaza_service", self.plaza):
+            client = TestClient(app)
+            try:
+                response = client.get(f"/share/p/{post['slug']}")
+            finally:
+                client.close()
+        self.assertEqual(response.status_code, 404)
+
+    def test_favorites_pagination_reports_more(self):
+        for trip_id in self.trip_ids:
+            post = self.plaza.create_post(trip_id, "owner-1")
+            self.plaza.toggle_favorite(post["id"], "viewer-1")
+        first = self.plaza.list_favorites("viewer-1", limit=2)
+        self.assertEqual(len(first["items"]), 2)
+        self.assertTrue(first["has_more"])
+        rest = self.plaza.list_favorites("viewer-1", limit=2, offset=first["next_offset"])
+        self.assertEqual(len(rest["items"]), 1)
+        self.assertFalse(rest["has_more"])
