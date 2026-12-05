@@ -148,7 +148,9 @@ class BaiduSearchService:
                     db.execute("INSERT INTO search_provider_budget(day,provider,used,last_at) VALUES(?,?,?,?) ON CONFLICT(day,provider) DO UPDATE SET used=excluded.used,last_at=excluded.last_at", (day, provider["id"], used + 1, scheduled))
                 break
             except sqlite3.OperationalError as exc:
-                if "locked" in str(exc).lower() and attempt == 0:
+                # 并发首建场景在 Windows 上可能报 readonly（连接撞上半创建状态的库文件）
+                message = str(exc).lower()
+                if ("locked" in message or "readonly" in message) and attempt == 0:
                     time.sleep(0.1)
                     continue
                 raise
