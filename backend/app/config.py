@@ -54,6 +54,10 @@ class Settings(BaseSettings):
     road_routes_enabled: bool = True
     road_routes_max_seconds: float = 12
     road_routes_max_calls: int = 24
+    # 并发预取：把一轮要用的路线同时查几段；qps 是全局令牌桶上限（防超配额）。
+    # 两者配合才不会"并发数上去了、QPS 仍然超"。
+    road_routes_concurrency: int = Field(default=3, ge=1, le=16)
+    road_routes_qps: float = Field(default=3, gt=0, le=50)
     mcp_warmup_on_startup: bool = True
     mcp_pool_size: int = 4
     mcp_startup_timeout: int = 120

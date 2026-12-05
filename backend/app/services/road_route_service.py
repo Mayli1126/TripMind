@@ -1,5 +1,6 @@
 """按日期时间查询高德道路路线，价格仅供参考，不是票务报价。"""
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from math import ceil, isfinite
 from threading import Lock
@@ -14,8 +15,38 @@ from .route_optimizer import route_optimizer
 
 _CACHE = OrderedDict()
 _LOCK = Lock()
-_REQUEST_LOCK = Lock()
-_LAST_REQUEST = 0.0
+# 全局令牌桶：限制每秒请求数（防超配额），但不再是"每 0.35 秒才放行一个"。
+_QPS_LOCK = Lock()
+_TOKENS = 0.0
+_LAST_REFILL = 0.0
+
+
+def _acquire_slot(deadline: float, qps: float) -> bool:
+    """拿到一个调用名额才允许发请求；超过截止时间返回 False。"""
+    global _TOKENS, _LAST_REFILL
+    qps = max(0.5, float(qps or 1))
+    while True:
+        with _QPS_LOCK:
+            now = monotonic()
+            if _LAST_REFILL == 0.0:
+                _TOKENS, _LAST_REFILL = 1.0, now
+            else:
+                _TOKENS = min(qps, _TOKENS + (now - _LAST_REFILL) * qps)
+                _LAST_REFILL = now
+            if _TOKENS >= 1:
+                _TOKENS -= 1
+                return True
+            wait = (1 - _TOKENS) / qps
+        if now + wait >= deadline:
+            return False
+        sleep(min(wait, 0.05))
+
+
+def reset_rate_limiter() -> None:
+    """测试用：清空令牌桶状态。"""
+    global _TOKENS, _LAST_REFILL
+    with _QPS_LOCK:
+        _TOKENS, _LAST_REFILL = 0.0, 0.0
 
 
 class _RouteFallback(Exception):
@@ -37,15 +68,73 @@ class RoadRouteResolver:
         self.enabled = enabled and self.settings.road_routes_enabled
         self.deadline = monotonic() + max(0, self.settings.road_routes_max_seconds)
         self.calls = 0
+        self._calls_lock = Lock()
         # 旧调用参数保留兼容；备选方式改由用户展开查询，不再自动比较打车。
         self.compare_modes = compare_modes
         self.optimization_goal = optimization_goal
         self.travelers = max(1, travelers)
         self.allow_taxi = allow_taxi
 
+    @property
+    def _qps(self) -> float:
+        # 测试替身构造的 settings 可能没有新字段，缺省即回到安全默认值。
+        return float(getattr(self.settings, "road_routes_qps", 3) or 3)
+
+    @property
+    def _concurrency(self) -> int:
+        return max(1, int(getattr(self.settings, "road_routes_concurrency", 3) or 3))
+
     def resolve(self, start, end, date, time, preference=""):
         # 默认只取一种方式；其他方式由用户展开时查询，不再自动切换为打车。
         return self._resolve_mode(start, end, date, time, preference)
+
+    def _cache_key(self, start, end, date, time, preference=""):
+        """缓存维度：方向、日期、按三十分钟分桶的出发时间、交通方式。
+
+        抽出来给 prefetch 复用——键必须和 _resolve 里完全一致，否则预取了也命中不了。
+        """
+        pref = self.preference or preference
+        distance = route_optimizer.distance(start, end) if (start and end) else 0
+        self_drive = "自驾" in pref or pref in ("driving", "taxi", "打车", "专车")
+        mode = self.route_mode(pref, distance)
+        bucket = f"{time[:3]}{int(time[3:]) // 30 * 30:02d}"
+        return (self.city, date, bucket, mode, self_drive,
+                *(round(v, 6) for p in (start, end) for v in (p.longitude, p.latitude)))
+
+    def _cached(self, key) -> bool:
+        """本地 LRU 是否已有未过期结果；Redis 模式的命中交给 _resolve 自己判断。"""
+        if self.settings.cache_enabled:
+            return False
+        with _LOCK:
+            item = _CACHE.get(key)
+            if item and item[0] > monotonic():
+                _CACHE.move_to_end(key)
+                return True
+        return False
+
+    def prefetch(self, legs) -> int:
+        """把这一轮要用的路线并发查完，随后顺序 resolve 直接命中缓存。
+
+        legs: [(start, end, date, time, preference), ...]
+        仍然受全局 QPS 令牌桶、单轮调用上限和截止时间约束——只是把"一次一段"
+        换成"并发几段"，总请求数不变，速度取决于并发度而不是并发数×节流间隔。
+        """
+        if not (self.enabled and self.settings.amap_api_key):
+            return 0
+        unique = {}
+        for start, end, date, time, preference in legs:
+            if not start or not end:
+                continue
+            key = self._cache_key(start, end, date, time, preference)
+            if key in unique or self._cached(key):
+                continue
+            unique[key] = (start, end, date, time, preference)
+        if not unique:
+            return 0
+        workers = min(self._concurrency, len(unique))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="route-prefetch") as pool:
+            list(pool.map(lambda args: self._resolve(*args), list(unique.values())))
+        return len(unique)
 
     @staticmethod
     def route_mode(preference, distance):
@@ -116,9 +205,7 @@ class RoadRouteResolver:
             emit('map_route','fallback','degraded',reason='missing_coordinates' if not valid else 'not_enabled')
             return fallback
         # 缓存维度包含方向、日期、按三十分钟分桶的出发时间和交通方式。
-        bucket = f"{time[:3]}{int(time[3:]) // 30 * 30:02d}"
-        key = (self.city, date, bucket, mode, self_drive, *(round(v, 6) for p in (start, end)
-                                                for v in (p.longitude, p.latitude)))
+        key = self._cache_key(start, end, date, time, preference)
         with _LOCK:
             cached = None if self.settings.cache_enabled else _CACHE.get(key)
             if cached and cached[0] > monotonic():
@@ -127,23 +214,25 @@ class RoadRouteResolver:
                 return cached[1].model_copy(deep=True)
         emit('cache','road_route','lookup',hit=False)
         remaining = self.deadline - monotonic()
-        if remaining <= 0 or self.calls >= self.settings.road_routes_max_calls:
+        if remaining <= 0:
             emit('map_route','fallback','degraded',reason='query_budget_exhausted')
             return fallback
-        self.calls += 1
-        global _LAST_REQUEST
-        with _REQUEST_LOCK:
-            delay = max(0, .35 - (monotonic() - _LAST_REQUEST))
-            if monotonic() + delay >= self.deadline:
+        with self._calls_lock:
+            if self.calls >= self.settings.road_routes_max_calls:
+                emit('map_route','fallback','degraded',reason='query_budget_exhausted')
                 return fallback
-            sleep(delay)
-            _LAST_REQUEST = monotonic()
+            self.calls += 1
+        # 并发化后不能再用"睡到上次请求后 0.35 秒"来串行；改成全局令牌桶限速。
+        if not _acquire_slot(self.deadline, self._qps):
+            emit('map_route','fallback','degraded',reason='query_budget_exhausted')
+            return fallback
         remaining = self.deadline - monotonic()
         if remaining <= 0:
             return fallback
         params = dict(key=self.settings.amap_api_key,
                       origin=f"{start.longitude:.6f},{start.latitude:.6f}",
                       destination=f"{end.longitude:.6f},{end.latitude:.6f}", extensions="all")
+        bucket = key[2]
         path = "transit/integrated" if mode == "transit" else mode
         url = f"https://restapi.amap.com/v3/direction/{path}"
         if mode == "cycling":

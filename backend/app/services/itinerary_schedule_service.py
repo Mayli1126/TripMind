@@ -9,6 +9,9 @@ class ItineraryScheduleService:
     def build(self, plan, route_resolver=None, day_indexes=None, *, preserve_order=False):
         from .patch_service import ensure_stable_ids
         ensure_stable_ids(plan)
+        # 先把本轮要用的路线并发查完（QPS 仍由全局令牌桶把关），
+        # 后面的顺序 resolve 直接命中缓存——串行等待就变成了并发等待。
+        self._prefetch_legs(plan, route_resolver, day_indexes)
         previous_location = None
         for index, day in enumerate(plan.days):
             start = previous_location or (day.hotel.location if day.hotel else None)
@@ -18,6 +21,45 @@ class ItineraryScheduleService:
                 (day.attractions[-1].route_exit.location if day.attractions[-1].route_exit
                  else day.attractions[-1].location) if day.attractions else previous_location)
         return plan
+
+    @staticmethod
+    def _reference_time(suitable_time) -> str:
+        # 公交接口需要参考出发时段；这只是查询条件，不能变成用户的行程钟点。
+        return "18:00" if suitable_time in {"evening", "night"} else "10:00"
+
+    def _prefetch_legs(self, plan, resolver, day_indexes):
+        """按 _build_day 的同一套规则列出所有路段，交给解析器并发预取。
+
+        只做"提前查"，不改变任何排程结果；测试替身没有 prefetch 时静默跳过。
+        """
+        prefetch = getattr(resolver, "prefetch", None)
+        if not callable(prefetch):
+            return
+        legs = []
+        previous_location = None
+        for index, day in enumerate(plan.days):
+            start = previous_location or (day.hotel.location if day.hotel else None)
+            if day_indexes is None or index in day_indexes:
+                journey = plan.intercity_journey
+                if journey and journey.arrival_date == day.date:
+                    start = None  # 同 _build_day：接驳坐标未知时首段不查
+                for attraction in day.attractions:
+                    entry = attraction.route_entry.location if attraction.route_entry else attraction.location
+                    if start and entry:
+                        legs.append((start, entry, day.date,
+                                     self._reference_time(attraction.suitable_time), day.transportation))
+                    start = attraction.route_exit.location if attraction.route_exit else attraction.location
+                returning = plan.return_journey
+                if (day.hotel and day.attractions and day.hotel.location
+                        and not (returning and returning.departure_date == day.date)):
+                    legs.append((start, day.hotel.location, day.date,
+                                 self._reference_time(day.attractions[-1].suitable_time),
+                                 day.transportation))
+            previous_location = day.hotel.location if day.hotel else (
+                (day.attractions[-1].route_exit.location if day.attractions[-1].route_exit
+                 else day.attractions[-1].location) if day.attractions else previous_location)
+        if legs:
+            prefetch(legs)
 
     def _build_day(self, plan, day, start, resolver):
         day.schedule_mode = "duration"
@@ -62,7 +104,8 @@ class ItineraryScheduleService:
     @staticmethod
     def _append_transport(day, start, end, destination, resolver, suitable_time, *, returning_hotel=False, choices=None):
         # 公交接口需要参考出发时段；这只是查询条件，不能变成用户的行程钟点。
-        reference_time = "18:00" if suitable_time in {"evening", "night"} else "10:00"
+        # 与 _prefetch_legs 共用同一函数，保证预取的缓存键和实际查询一致。
+        reference_time = ItineraryScheduleService._reference_time(suitable_time)
         choice = (choices or {}).get((str(start), str(end)))
         selected = choice.selected_route_mode if choice else ""
         # 显式选择优先于全局偏好；新建解析器仍复用道路缓存，保存时重新核验。
