@@ -1,3 +1,4 @@
+import unittest
 from unittest import TestCase
 
 from app.models.schemas import Attraction, DayPlan, Hotel, Location, TripPlan
@@ -82,3 +83,21 @@ class RouteOptimizerTests(TestCase):
         self.assertEqual(result.days[1].route_summary.start_anchor, "第一晚酒店")
         self.assertEqual(result.days[1].attractions[0].name, "靠近前一晚酒店")
         self.assertGreater(result.days[1].route_summary.end_transfer_km, 0)
+
+
+class SpeedInferenceTests(unittest.TestCase):
+    """交通方式推断：显式描述优先，否则按距离分档（不假设用户一定打车/步行）。"""
+
+    def test_explicit_mode_overrides_distance(self):
+        from app.services.route_optimizer import RouteOptimizer
+        optimizer = RouteOptimizer()
+        # 3km 距离按分档是"地铁/公交"，但用户显式说打车 → 取打车速度
+        explicit = optimizer._determine_speed("打车", 3.0)
+        by_distance = optimizer._determine_speed("", 3.0)
+        self.assertGreater(explicit, by_distance, "显式打车应快于距离推断的公交")
+
+    def test_distance_bands_when_no_hint(self):
+        from app.services.route_optimizer import RouteOptimizer
+        optimizer = RouteOptimizer()
+        self.assertLess(optimizer._determine_speed("", 0.8), optimizer._determine_speed("", 8.0))
+        self.assertLess(optimizer._determine_speed("", 8.0), optimizer._determine_speed("", 15.0))

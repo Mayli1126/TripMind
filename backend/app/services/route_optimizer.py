@@ -184,23 +184,27 @@ class RouteOptimizer:
         return ordered
 
     def _determine_speed(self, transport_desc: str, distance_km: float) -> float:
-        """根据距离和交通描述确定速度。"""
-        # 根据距离判断
+        """交通方式推断：用户/计划里显式写了方式优先，否则按距离分档。
+
+        显式 > 推断是项目一贯原则；距离分档（步行/公交/地铁或打车）只作
+        缺省估计，不假设用户一定打车或一定步行。
+        """
+        if transport_desc:
+            # 常见说法 → 速度档（SPEED_MAP 的键是规划口径，不是口语）
+            aliases = (("步行", "walking"), ("骑行", "地铁/公交"),
+                       ("公交", "地铁/公交"), ("地铁", "地铁/公交"),
+                       ("打车", "打车或地铁"), ("出租", "打车或地铁"),
+                       ("驾车", "driving"), ("开车", "driving"))
+            for alias, mode in aliases:
+                if alias in transport_desc:
+                    return self.SPEED_MAP[mode]
         if distance_km < 1.5:
             return self.SPEED_MAP["walking"]
-        elif distance_km < 5.0:
+        if distance_km < 5.0:
             return self.SPEED_MAP["地铁/公交"]
-        elif distance_km < 10.0:
+        if distance_km < 10.0:
             return self.SPEED_MAP["地铁或打车"]
-        else:
-            return self.SPEED_MAP["打车或地铁"]
-
-        # 如果有交通描述，使用描述中的速度
-        for mode, speed in self.SPEED_MAP.items():
-            if mode in transport_desc:
-                return speed
-
-        return 22.0  # 默认速度
+        return self.SPEED_MAP["打车或地铁"]
 
     def _nearest_neighbor(
         self,
