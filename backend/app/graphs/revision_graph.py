@@ -66,11 +66,12 @@ def _get_patch_llm() -> LLMClient:
                 # 结构化 JSON 翻译任务：低温保证键名遵循度（高温导致解析失败率升高）。
                 temperature=0.2,
                 max_tokens=2200,
+                purpose="revision",
             )
         else:
             from ..services.llm_service import get_llm
 
-            _patch_llm = get_llm()
+            _patch_llm = get_llm("revision")
     return _patch_llm
 
 

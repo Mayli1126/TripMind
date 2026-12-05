@@ -854,11 +854,12 @@ def _get_suggestions_llm():
                 model=os.getenv("LLM_PATCH_MODEL").strip(),
                 temperature=1.0,
                 max_tokens=1024,
+                purpose="tips",
             )
         else:
             from .llm_service import get_llm
 
-            _suggestions_llm = get_llm()
+            _suggestions_llm = get_llm("tips")
     return _suggestions_llm
 
 

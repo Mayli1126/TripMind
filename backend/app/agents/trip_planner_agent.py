@@ -49,7 +49,7 @@ class MultiAgentTripPlanner:
         try:
             # 初始化前校验配置，不保留后续未使用的局部副本。
             get_settings()
-            self.llm = get_llm()
+            self.llm = get_llm("research")
             # 同一个 Planner 实例不会同时服务两份旅行，避免 Agent 历史和 MCP 会话串线。
             self._request_lock = Lock()
 
@@ -66,7 +66,7 @@ class MultiAgentTripPlanner:
             logger.info("  - 创建景点搜索Agent...")
             self.attraction_agent = SimpleAgent(
                 name="景点搜索专家",
-                llm=create_llm(),
+                llm=create_llm("research"),
                 system_prompt=ATTRACTION_AGENT_PROMPT,
                 allowed_tools={"amap_maps_text_search", "amap_maps_search_detail"}, require_tool=True,
             )
@@ -76,7 +76,7 @@ class MultiAgentTripPlanner:
             logger.info("  - 创建天气查询Agent...")
             self.weather_agent = SimpleAgent(
                 name="天气查询专家",
-                llm=create_llm(),
+                llm=create_llm("research"),
                 system_prompt=WEATHER_AGENT_PROMPT,
                 allowed_tools={"amap_maps_weather"}, require_tool=True,
             )
@@ -86,7 +86,7 @@ class MultiAgentTripPlanner:
             logger.info("  - 创建酒店推荐Agent...")
             self.hotel_agent = SimpleAgent(
                 name="酒店推荐专家",
-                llm=create_llm(),
+                llm=create_llm("research"),
                 system_prompt=HOTEL_AGENT_PROMPT,
                 allowed_tools={"amap_maps_text_search", "amap_maps_search_detail"}, require_tool=True,
             )
@@ -96,7 +96,7 @@ class MultiAgentTripPlanner:
             logger.info("  - 创建通勤查询Agent...")
             self.transport_agent = SimpleAgent(
                 name="通勤查询专家",
-                llm=create_llm(),
+                llm=create_llm("research"),
                 system_prompt=TRANSPORT_AGENT_PROMPT,
                 allowed_tools={"amap_maps_direction_transit_integrated_by_address", "amap_maps_geo",
                                "amap_maps_direction_transit_integrated"}, require_tool=True,
@@ -113,6 +113,7 @@ class MultiAgentTripPlanner:
                     model=planner_model,
                     temperature=1.0,
                     max_tokens=int(os.getenv("LLM_MAX_TOKENS", "8192")),
+                    purpose="planner",
                 )
                 if planner_model
                 else self.llm

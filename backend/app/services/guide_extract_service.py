@@ -129,11 +129,12 @@ def _get_guide_llm() -> LLMClient:
                 model=model,
                 temperature=1.0,
                 max_tokens=int(os.getenv("LLM_MAX_TOKENS", "8192")),
+                purpose="guide_extract",
             )
         else:
             from .llm_service import get_llm
 
-            _guide_llm = get_llm()
+            _guide_llm = get_llm("guide_extract")
     return _guide_llm
 
 
@@ -187,7 +188,7 @@ def _get_vision_llm() -> LLMClient:
             raise VisionModelNotConfigured(
                 "截图导入需要在 .env 配置 LLM_VISION_MODEL（视觉模型，如 qwen3-vl-plus）"
             )
-        _vision_llm = LLMClient(model=model, temperature=1.0, max_tokens=8192)
+        _vision_llm = LLMClient(model=model, temperature=1.0, max_tokens=8192, purpose="guide_vision")
     return _vision_llm
 
 

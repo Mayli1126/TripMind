@@ -50,11 +50,11 @@ def _get_repair_llm() -> Any:
             if model:
                 from ..infrastructure.llm_client import LLMClient
 
-                _repair_llm = LLMClient(model=model, temperature=0.2, max_tokens=4000)
+                _repair_llm = LLMClient(model=model, temperature=0.2, max_tokens=4000, purpose="repair")
             else:
                 from ..services.llm_service import get_llm
 
-                _repair_llm = get_llm()
+                _repair_llm = get_llm("repair")
         return _repair_llm
 
 logger = get_logger(__name__)

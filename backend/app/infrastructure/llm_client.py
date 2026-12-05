@@ -12,11 +12,14 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import httpx
-from openai import APIConnectionError, APITimeoutError, OpenAI
+from openai import APIConnectionError, APITimeoutError, BadRequestError, OpenAI
+
+from . import llm_meter
 
 _RETRYABLE_CAUSES = (APITimeoutError, APIConnectionError)
 
@@ -40,6 +43,10 @@ class LLMResult:
 class LLMClient:
     """OpenAI 兼容端点的同步客户端，带“代理超时后切直连”回退。"""
 
+    # 计量归属与模型名给类级默认值：测试会用 __new__ 绕过 __init__ 构造最小客户端。
+    model: str = ""
+    purpose: Optional[str] = None
+
     def __init__(
         self,
         model: Optional[str] = None,
@@ -48,8 +55,11 @@ class LLMClient:
         temperature: float = 1.0,
         max_tokens: Optional[int] = None,
         timeout: Optional[int] = None,
+        purpose: Optional[str] = None,
     ) -> None:
         self.model = model or os.getenv("LLM_MODEL_ID", "")
+        # 计量归属（2.1）：客户端自带的模块用途优先于任务上下文，用于按功能分账。
+        self.purpose = purpose
         self.api_key = api_key or os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY", "")
         self.base_url = (
             base_url
@@ -97,6 +107,34 @@ class LLMClient:
                 self._direct_client = self._make_direct_client()
             return self._direct_client
 
+    @staticmethod
+    def _usage_numbers(usage: Any) -> tuple[int, int, int]:
+        """从 usage 对象取 (prompt, completion, cached)；上游缺失时返回全 0。"""
+        if not usage:
+            return 0, 0, 0
+        prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
+        completion = int(getattr(usage, "completion_tokens", 0) or 0)
+        details = getattr(usage, "prompt_tokens_details", None)
+        cached = int(getattr(details, "cached_tokens", 0) or 0) if details else 0
+        return prompt, completion, cached
+
+    def _meter(self, *, started: float, messages: Any, usage: Any = None,
+               content: str = "", stream: bool = False, ok: bool = True,
+               error_type: Optional[str] = None) -> None:
+        """一次调用一行账；上游没给 usage 时按字符估算并标记 estimated。"""
+        prompt, completion, cached = self._usage_numbers(usage)
+        estimated = False
+        if ok and not usage:
+            prompt = llm_meter.estimate_prompt_tokens(messages)
+            completion = llm_meter.estimate_tokens(content)
+            estimated = True
+        llm_meter.record(
+            model=self.model, purpose=self.purpose,
+            prompt_tokens=prompt, completion_tokens=completion, cached_tokens=cached,
+            estimated=estimated, latency_ms=int((time.perf_counter() - started) * 1000),
+            ok=ok, error_type=error_type, stream=stream,
+        )
+
     def _direct_complete(self, messages: list[dict], **kwargs: Any) -> LLMResult:
         from .provider_guard import provider_guard
         with provider_guard.slot('llm', self.api_key, self.base_url):
@@ -104,7 +142,7 @@ class LLMClient:
 
     def _direct_complete_guarded(self, messages: list[dict], **kwargs: Any) -> LLMResult:
         client = self._get_direct_client()
-        stream = client.chat.completions.create(
+        params = dict(
             model=self.model,
             messages=messages,
             temperature=kwargs.get("temperature", self.temperature),
@@ -112,30 +150,49 @@ class LLMClient:
             stream=True,
             **{k: v for k, v in kwargs.items() if k not in ("temperature", "max_tokens")},
         )
-        parts: list[str] = []
-        reasoning: list[str] = []
-        calls: dict[int, dict] = {}
-        finish_reason = None
-        with stream:
-            for chunk in stream:
-                if chunk.choices:
-                    choice = chunk.choices[0]
-                    parts.append(choice.delta.content or "")
-                    reasoning.append(getattr(choice.delta, "reasoning_content", None) or "")
-                    finish_reason = choice.finish_reason or finish_reason
-                    # 工具参数可能跨多个流片段，必须按 index 合并，不能只收集 content。
-                    for delta in choice.delta.tool_calls or []:
-                        call = calls.setdefault(delta.index, {"id": "", "type": "function",
-                                                              "function": {"name": "", "arguments": ""}})
-                        if delta.id:
-                            # 调用 ID 是完整标识；兼容上游重复发送，但不能拼成另一个 ID。
-                            if call["id"] and call["id"] != delta.id:
-                                raise ValueError("流式工具调用标识发生冲突")
-                            call["id"] = delta.id
-                        if delta.function:
-                            call["function"]["name"] += delta.function.name or ""
-                            call["function"]["arguments"] += delta.function.arguments or ""
-        return LLMResult(content="".join(parts), tool_calls=[calls[i] for i in sorted(calls)],
+        # 请求上游在最后一个 chunk 返回 usage；不支持该参数的端点退化为估算。
+        params.setdefault("stream_options", {"include_usage": True})
+        started = time.perf_counter()
+        try:
+            try:
+                stream = client.chat.completions.create(**params)
+            except BadRequestError:
+                params.pop("stream_options", None)
+                stream = client.chat.completions.create(**params)
+            parts: list[str] = []
+            reasoning: list[str] = []
+            calls: dict[int, dict] = {}
+            finish_reason = None
+            usage = None
+            with stream:
+                for chunk in stream:
+                    # 末包通常 choices 为空、只带 usage；不能因为空 choices 就跳过。
+                    if getattr(chunk, "usage", None):
+                        usage = chunk.usage
+                    if chunk.choices:
+                        choice = chunk.choices[0]
+                        parts.append(choice.delta.content or "")
+                        reasoning.append(getattr(choice.delta, "reasoning_content", None) or "")
+                        finish_reason = choice.finish_reason or finish_reason
+                        # 工具参数可能跨多个流片段，必须按 index 合并，不能只收集 content。
+                        for delta in choice.delta.tool_calls or []:
+                            call = calls.setdefault(delta.index, {"id": "", "type": "function",
+                                                                  "function": {"name": "", "arguments": ""}})
+                            if delta.id:
+                                # 调用 ID 是完整标识；兼容上游重复发送，但不能拼成另一个 ID。
+                                if call["id"] and call["id"] != delta.id:
+                                    raise ValueError("流式工具调用标识发生冲突")
+                                call["id"] = delta.id
+                            if delta.function:
+                                call["function"]["name"] += delta.function.name or ""
+                                call["function"]["arguments"] += delta.function.arguments or ""
+        except BaseException as exc:
+            self._meter(started=started, messages=messages, stream=True, ok=False,
+                        error_type=type(exc).__name__)
+            raise
+        content = "".join(parts)
+        self._meter(started=started, messages=messages, usage=usage, content=content, stream=True)
+        return LLMResult(content=content, tool_calls=[calls[i] for i in sorted(calls)],
                          finish_reason=finish_reason, reasoning_content="".join(reasoning) or None)
 
     # ------------------------------------------------------------------
@@ -155,11 +212,20 @@ class LLMClient:
         from .provider_guard import provider_guard
         client = self._get_direct_client() if self._proxy_broken else self._client
         with span('llm', 'structured_once', model=self.model[:100]):
-            with provider_guard.slot('llm', self.api_key, self.base_url):
-                response = client.chat.completions.create(model=self.model, messages=messages,
-                    temperature=self.temperature, **kwargs)
+            started = time.perf_counter()
+            try:
+                with provider_guard.slot('llm', self.api_key, self.base_url):
+                    response = client.chat.completions.create(model=self.model, messages=messages,
+                        temperature=self.temperature, **kwargs)
+            except BaseException as exc:
+                self._meter(started=started, messages=messages, ok=False,
+                            error_type=type(exc).__name__)
+                raise
         choice = response.choices[0]
-        return LLMResult(content=choice.message.content or "", raw=response,
+        content = choice.message.content or ""
+        self._meter(started=started, messages=messages, usage=getattr(response, "usage", None),
+                    content=content)
+        return LLMResult(content=content, raw=response,
                          finish_reason=choice.finish_reason,
                          reasoning_content=getattr(choice.message, "reasoning_content", None))
 
@@ -176,6 +242,7 @@ class LLMClient:
     def _invoke_untraced(self,messages,**kwargs):
         if self._proxy_broken:
             return self._direct_complete(messages, **kwargs)
+        started = time.perf_counter()
         try:
             from .provider_guard import provider_guard
             with provider_guard.slot('llm', self.api_key, self.base_url):
@@ -186,18 +253,23 @@ class LLMClient:
                     max_tokens=kwargs.get("max_tokens", self.max_tokens),
                     **{k: v for k, v in kwargs.items() if k not in ("temperature", "max_tokens")},
                 )
-                choice = response.choices[0]
-                return LLMResult(content=choice.message.content or "", raw=response,
-                                 tool_calls=[call.model_dump(exclude_none=True) for call in choice.message.tool_calls or []],
-                                 finish_reason=choice.finish_reason,
-                                 reasoning_content=getattr(choice.message, "reasoning_content", None))
         except Exception as exc:
+            self._meter(started=started, messages=messages, ok=False,
+                        error_type=type(exc).__name__)
             if _is_retryable(exc):
                 from .task_trace import emit
                 emit('llm','provider_retry','retrying',reason='switch_direct',error_type=type(exc).__name__)
                 self._proxy_broken = True
                 return self._direct_complete(messages, **kwargs)
             raise
+        choice = response.choices[0]
+        content = choice.message.content or ""
+        self._meter(started=started, messages=messages, usage=getattr(response, "usage", None),
+                    content=content)
+        return LLMResult(content=content, raw=response,
+                         tool_calls=[call.model_dump(exclude_none=True) for call in choice.message.tool_calls or []],
+                         finish_reason=choice.finish_reason,
+                         reasoning_content=getattr(choice.message, "reasoning_content", None))
 
     # 兼容旧调用名
     def complete(self, messages: list[dict], **kwargs: Any) -> str:

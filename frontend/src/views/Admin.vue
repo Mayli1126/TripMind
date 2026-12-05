@@ -18,6 +18,68 @@
         <small>这里是本项目记录，不是百度账号余额；失败请求保守计数，缓存命中不扣次数。普通版模型费用另算。</small>
       </template>
     </section>
+    <section class="runtime-card llm-card">
+      <div class="runtime-heading">
+        <div><span class="runtime-light" :class="{ ready: llm && llm.pricing.configured }" /><strong>模型成本账单</strong><span class="llm-scope">仅管理员可见</span></div>
+        <span class="llm-range">近 {{ llm?.days || 7 }} 天 · 北京时间每日重置</span>
+      </div>
+      <p v-if="llmError" class="admin-error">{{ llmError }}</p>
+      <template v-if="llm">
+        <p v-if="!llm.pricing.configured" class="llm-hint">{{ llm.pricing.hint }}</p>
+        <div class="llm-metrics">
+          <article><span>今日花费</span><strong>{{ money(llm.today.cost_yuan) }}</strong><small>{{ llm.today.calls }} 次调用 · {{ tokens(llm.today.total_tokens) }}</small></article>
+          <article><span>近 {{ llm.days }} 天花费</span><strong>{{ money(llm.range.cost_yuan) }}</strong><small>{{ llm.range.calls }} 次调用 · {{ tokens(llm.range.total_tokens) }} token</small></article>
+          <article><span>单次规划均值</span><strong>{{ money(perJob) }}</strong><small>{{ llm.range.jobs }} 个任务 · {{ tokens(perJobTokens) }} token/任务</small></article>
+          <article><span>计量可信度</span><strong>{{ llm.range.calls ? (estimatedRate + '%') : '—' }}</strong><small>估算调用占比 · {{ llm.range.unpriced_calls }} 次未计价</small></article>
+        </div>
+        <div class="llm-columns">
+          <div class="llm-panel">
+            <h4>每日用量</h4>
+            <div class="llm-bars">
+              <div v-for="day in llm.daily" :key="day.day" class="llm-bar">
+                <div class="llm-bar-slot"><div class="llm-bar-shape" :style="{ height: barHeight(day.total_tokens) }" /></div>
+                <b>{{ tokens(day.total_tokens) }}</b>
+                <small>{{ day.day.slice(5) }}</small>
+              </div>
+              <p v-if="!llm.daily.length" class="llm-empty">这段时间还没有调用记录。</p>
+            </div>
+          </div>
+          <div class="llm-panel">
+            <h4>按功能分布</h4>
+            <div class="llm-rows">
+              <div v-for="item in llm.by_feature" :key="item.feature" class="llm-row">
+                <span>{{ featureLabel(item.feature) }}</span>
+                <div class="llm-track"><i :style="{ width: featureWidth(item.calls) }" /></div>
+                <b>{{ item.calls }}</b>
+                <small>{{ money(item.cost_yuan) }}</small>
+              </div>
+              <p v-if="!llm.by_feature.length" class="llm-empty">还没有按功能的记录。</p>
+            </div>
+          </div>
+        </div>
+        <div class="llm-recent">
+          <div class="llm-recent-head"><h4>最近调用</h4><small>时间倒序，最多 12 条</small></div>
+          <div class="llm-recent-wrap">
+            <table>
+              <thead><tr><th>时间</th><th>功能</th><th>模型</th><th>输入/输出</th><th>耗时</th><th>状态</th><th>金额</th></tr></thead>
+              <tbody>
+                <tr v-for="row in recent" :key="row.id">
+                  <td>{{ formatClock(row.created_at) }}</td>
+                  <td>{{ featureLabel(row.feature) }}<em v-if="row.job_id" class="llm-job">{{ row.job_id.slice(0, 8) }}</em></td>
+                  <td class="llm-model">{{ row.model }}</td>
+                  <td>{{ row.prompt_tokens }} / {{ row.completion_tokens }}<em v-if="row.estimated" class="llm-est">估算</em></td>
+                  <td>{{ row.latency_ms }} ms</td>
+                  <td :class="row.ok ? 'llm-ok' : 'llm-fail'">{{ row.ok ? '成功' : row.error_type || '失败' }}</td>
+                  <td>{{ money(row.cost_yuan) }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <p v-if="!recent.length" class="llm-empty">还没有调用记录。</p>
+          </div>
+        </div>
+        <small class="llm-note">金额按 <code>LLM_PRICE_JSON</code> 单价（{{ llm.pricing.unit }}）估算，用于成本决策，不是财务对账凭证；上游未返回 usage 的调用按字符估算并标记「估算」。此页数据只有管理员能看到，普通用户界面不展示任何用量或花费。</small>
+      </template>
+    </section>
     <div class="admin-tabs"><button v-for="tab in tabs" :key="tab.key" :class="{ active: section === tab.key }" @click="section = tab.key">{{ tab.label }}</button></div>
     <div class="admin-table-wrap">
       <table v-if="section === 'users'"><thead><tr><th>用户</th><th>身份</th><th>行程</th><th>攻略</th><th>注册时间</th></tr></thead><tbody><tr v-for="user in data.users" :key="user.id"><td>{{ user.username }}</td><td>{{ user.role === 'admin' ? '管理员' : '普通用户' }}</td><td>{{ user.trip_count }}</td><td>{{ user.guide_count }}</td><td>{{ formatDate(user.created_at) }}</td></tr></tbody></table>
@@ -41,6 +103,18 @@ interface JobRow { id: string; username: string; created_at: number }
 interface Overview { users: UserRow[]; trips: TripRow[]; guides: GuideRow[]; jobs: JobRow[] }
 interface RuntimeState { ready: boolean; phase: string; error: string; llm_configured: boolean; redis_enabled: boolean; mcp: { ready_sessions: number; pool_size: number }; worker: { running: boolean } }
 interface SearchQuota { date: string; configured: boolean; active_provider: string | null; providers: { id: string; label: string; daily_limit: number; used: number; remaining: number; enabled: boolean }[] }
+interface LlmRow { feature: string; calls: number; total_tokens: number; cost_yuan: number | null; unpriced_calls: number }
+interface LlmUsage {
+  days: number
+  today: { calls: number; total_tokens: number; cost_yuan: number | null; unpriced_calls: number }
+  range: { calls: number; total_tokens: number; cost_yuan: number | null; unpriced_calls: number; estimated_calls: number; jobs: number }
+  daily: { day: string; calls: number; total_tokens: number; cost_yuan: number | null }[]
+  by_feature: LlmRow[]
+  by_model: (LlmRow & { model: string })[]
+  pricing: { configured: boolean; currency: string; unit: string; hint: string; models: Record<string, { input_yuan_per_million: number; output_yuan_per_million: number }> }
+  budget: { enabled: boolean; configured: boolean; daily_yuan: number | null; per_user_yuan: number | null; today_spent_yuan: number | null }
+}
+interface LlmRecent { id: number; feature: string; model: string; job_id: string | null; prompt_tokens: number; completion_tokens: number; estimated: number; latency_ms: number; ok: number; error_type: string | null; cost_yuan: number | null; created_at: number }
 type Section = keyof Overview
 const data = ref<Overview>({ users: [], trips: [], guides: [], jobs: [] })
 const section = ref<Section>('users')
@@ -50,12 +124,54 @@ const runtime = ref<RuntimeState | null>(null)
 const runtimeError = ref('')
 const searchQuota = ref<SearchQuota | null>(null)
 const searchQuotaError = ref('')
+const llm = ref<LlmUsage | null>(null)
+const recent = ref<LlmRecent[]>([])
+const llmError = ref('')
 const warming = ref(false)
 const detail = ref('')
 const detailTitle = ref('')
 const tabs: { key: Section; label: string }[] = [{ key: 'users', label: '用户' }, { key: 'trips', label: '全部行程' }, { key: 'guides', label: '全部攻略' }, { key: 'jobs', label: '规划任务' }]
 const stats = computed(() => tabs.map(tab => ({ label: tab.label, count: data.value[tab.key].length })))
 const formatDate = (value: number) => new Date(value * 1000).toLocaleString('zh-CN')
+const formatClock = (value: number) => new Date(value * 1000).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+
+// 账单展示口径：单价未配置时金额是「未配置」，不是 0 元——不能把没算的钱显示成免费。
+const FEATURE_LABELS: Record<string, string> = {
+  planning: '行程规划', revision: '修改解析', research: '资料查询', repair: '行程修复',
+  tips: '出行贴士', chat: '需求对话', guide_extract: '攻略提取', guide_vision: '截图识别',
+  price: '价格参考', distill: '记忆蒸馏', assistant: '行程助手', unknown: '未归类',
+}
+const featureLabel = (key: string) => FEATURE_LABELS[key] || key
+const money = (value: number | null | undefined) => (value === null || value === undefined ? '未配置' : `¥${value.toFixed(4)}`)
+const tokens = (value: number | null | undefined) => {
+  const n = value || 0
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`
+  return String(n)
+}
+const estimatedRate = computed(() => {
+  const range = llm.value?.range
+  if (!range?.calls) return '0'
+  return ((range.estimated_calls / range.calls) * 100).toFixed(0)
+})
+const perJob = computed(() => {
+  const range = llm.value?.range
+  if (!range || !range.jobs) return null
+  return range.cost_yuan === null ? null : range.cost_yuan / range.jobs
+})
+const perJobTokens = computed(() => {
+  const range = llm.value?.range
+  if (!range || !range.jobs) return 0
+  return Math.round(range.total_tokens / range.jobs)
+})
+const barHeight = (value: number) => {
+  const max = Math.max(...(llm.value?.daily.map(day => day.total_tokens) || [1]), 1)
+  return `${Math.max(4, Math.round((value / max) * 100))}%`
+}
+const featureWidth = (calls: number) => {
+  const max = Math.max(...(llm.value?.by_feature.map(item => item.calls) || [1]), 1)
+  return `${Math.max(3, Math.round((calls / max) * 100))}%`
+}
 
 async function load() {
   loading.value = true
@@ -63,7 +179,22 @@ async function load() {
   try { data.value = (await apiClient.get<Overview>('/api/admin/overview')).data }
   catch (cause: any) { error.value = cause.response?.data?.detail || '暂时无法读取管理数据。' }
   finally { loading.value = false }
-  await Promise.all([loadRuntime(), loadSearchQuota()])
+  await Promise.all([loadRuntime(), loadSearchQuota(), loadLlmUsage()])
+}
+
+async function loadLlmUsage() {
+  // 只读本地账本，不触发任何真实模型调用。
+  try {
+    const [usage, rows] = await Promise.all([
+      apiClient.get<LlmUsage>('/api/admin/llm/usage', { params: { days: 7 } }),
+      apiClient.get<{ items: LlmRecent[] }>('/api/admin/llm/usage/recent', { params: { limit: 12 } }),
+    ])
+    llm.value = usage.data
+    recent.value = rows.data.items
+    llmError.value = ''
+  } catch (cause: any) {
+    llmError.value = cause.response?.data?.detail || '暂时无法读取模型成本账单。'
+  }
 }
 
 async function loadSearchQuota() {
@@ -102,6 +233,45 @@ onMounted(load)
 </script>
 
 <style scoped>
+.llm-card { margin: 18px 0 30px; }
+.llm-scope { border: 1px solid #e2edf0; border-radius: 10px; padding: 2px 8px; font-size: 10px; color: #8ca1aa; }
+.llm-range { font-size: 11px; color: #93a8b1; }
+.llm-hint { margin: 14px 0 0 !important; padding: 10px 14px; border-radius: 12px; background: #fdf7ec; color: #a9834f !important; border: 1px solid #f3e6ce; }
+.llm-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; margin: 20px 0 8px; }
+.llm-metrics article { padding: 16px 18px; border: 1px solid #e6eef1; border-radius: 16px; background: #fcfdfd; display: flex; flex-direction: column; gap: 8px; }
+.llm-metrics span { font-size: 11px; color: #93a8b1; }
+.llm-metrics strong { font-size: 22px; font-weight: 500; color: #305663; }
+.llm-metrics small { font-size: 10px; color: #a3b2b8; }
+.llm-columns { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin: 20px 0 6px; }
+.llm-panel { border: 1px solid #e9f0f2; border-radius: 16px; padding: 16px 18px 8px; }
+.llm-panel h4, .llm-recent h4 { margin: 0 0 14px; font-size: 12px; font-weight: 500; color: #4c7280; letter-spacing: .5px; }
+.llm-bars { display: flex; align-items: stretch; gap: 10px; height: 148px; padding-bottom: 6px; }
+.llm-bar { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0; }
+.llm-bar-slot { flex: 1; width: 100%; display: flex; align-items: flex-end; justify-content: center; }
+.llm-bar-shape { width: 66%; min-height: 4px; border-radius: 6px 6px 2px 2px; background: linear-gradient(180deg, #8ed0d9, #5fa8b6); }
+.llm-bar b { font-size: 10px; font-weight: 500; color: #5c7884; }
+.llm-bar small { font-size: 9px; color: #a9b8be; }
+.llm-rows { display: flex; flex-direction: column; gap: 9px; padding-bottom: 8px; }
+.llm-row { display: grid; grid-template-columns: 72px 1fr 44px 76px; align-items: center; gap: 10px; font-size: 11px; color: #5c7884; }
+.llm-row b { font-weight: 500; text-align: right; }
+.llm-row small { text-align: right; color: #93a8b1; }
+.llm-track { height: 6px; border-radius: 4px; background: #eef4f6; overflow: hidden; }
+.llm-track i { display: block; height: 100%; border-radius: 4px; background: linear-gradient(90deg, #a5dbe3, #66b0bd); }
+.llm-recent { margin-top: 22px; border-top: 1px solid #eef3f5; padding-top: 18px; }
+.llm-recent-head { display: flex; align-items: baseline; justify-content: space-between; }
+.llm-recent-head small { font-size: 10px; color: #a9b8be; }
+.llm-recent-wrap { overflow-x: auto; }
+.llm-recent table { font-size: 11px; }
+.llm-recent th, .llm-recent td { padding: 10px 14px; }
+.llm-model { font-family: monospace; font-size: 10px; color: #6b8894; }
+.llm-job { font-style: normal; font-family: monospace; font-size: 9px; color: #b4c2c8; margin-left: 6px; }
+.llm-est { font-style: normal; margin-left: 5px; padding: 1px 5px; border-radius: 6px; background: #fdf7ec; color: #a9834f; font-size: 9px; }
+.llm-ok { color: #4f9683; }
+.llm-fail { color: #b07157; }
+.llm-empty { padding: 16px 0; font-size: 11px; color: #a9b8be; text-align: center; }
+.llm-note { display: block; margin-top: 16px; font-size: 10px; line-height: 1.9; color: #a3b2b8; }
+.llm-note code { padding: 1px 4px; border-radius: 4px; background: #f4f8f9; }
+@media (max-width: 900px) { .llm-columns { grid-template-columns: 1fr; } }
 .search-quota-card { margin-top: 18px; }
 .search-quota-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin: 18px 0; }
 .search-quota-grid article { padding: 16px; border: 1px solid #e3ecef; border-radius: 12px; }

@@ -17,6 +17,10 @@ def _prepare_request(raw_request, request: TripRequest, *, include_summary: bool
     owner_id = raw_request.state.user["id"]
     require_planning_runtime()
     enforce_planning_quota(owner_id)
+    # 成本预算闸门（2.1）：默认关闭，配置了「单价 + 日额度」才生效；
+    # 只拦新提交，不打断进行中的任务。
+    from ..infrastructure.llm_meter import enforce_budget
+    enforce_budget(owner_id)
     # 4c：分层记忆（显式偏好优先 + 推断记忆按本轮指令关键词召回）
     signal = " ".join(filter(None, [instruction, request.free_text_input,
                                     *(request.preferences or [])]))

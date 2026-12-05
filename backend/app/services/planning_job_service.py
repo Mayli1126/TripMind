@@ -366,7 +366,12 @@ class PlanningJobService:
 
     def _create_redis_job(self, job_type: str, payload: dict[str, Any], job_id: str = '') -> PlanningJobResponse:
         from ..infrastructure import redis_client
+        from .job_admission import submission_owner
 
+        # Worker 在另一个进程/线程里执行，提交人随载荷带过去，供成本账单归属。
+        owner = submission_owner.get()
+        if owner and owner != 'internal':
+            payload = {**payload, 'owner_id': owner}
         job_id = job_id or uuid4().hex
         recorder = RedisJobRecorder(job_id)
         now=_now().isoformat()
@@ -421,6 +426,9 @@ class PlanningJobService:
                     from fastapi import HTTPException
                     raise HTTPException(503,'规划队列已满，请稍后重试',headers={'Retry-After':'5'})
                 job['owner_id']=owner
+                # 子进程看不到父进程的 contextvar，成本账单归属随 spec 带下去。
+                if spec is not None:
+                    spec['user_id'] = owner
                 self._pending += 1
                 self._jobs[job_id] = job
                 self._append_event(job, 0, "queued", "任务已进入规划队列", "queued")
@@ -454,6 +462,15 @@ class PlanningJobService:
                 job["created_at"], started_at
             )
         self._update(job_id, 2, "starting", "正在准备地图工具与规划服务", "running")
+        # 成本账单归属（2.1）：任务内所有模型调用都记到这个 job 与它的提交人下面。
+        # 子进程自带 spec 会重新绑定（进程边界不传 contextvar），这里覆盖同线程执行路径。
+        from ..infrastructure import llm_meter
+        _usage_token = llm_meter.set_context(
+            job_id=job_id,
+            user_id=None if job.get('owner_id') in (None, '', 'internal') else job['owner_id'],
+            feature={'revision': 'revision', 'assistant_revision': 'revision'}.get(
+                (spec or {}).get('type', ''), 'planning'),
+        )
         try:
             callback=lambda progress, stage, message, agent=None, agent_status=None: self._update(
                     job_id, progress, stage, message, "running", agent, agent_status
@@ -487,6 +504,8 @@ class PlanningJobService:
                     public_message = str(exc)[:300]
                 self._jobs[job_id]["error"] = public_message or f'执行中断（{type(exc).__name__}），请重试；任务编号 {job_id}'
             self._update(job_id, 100, "failed", public_message or "规划失败，请稍后重试", "failed")
+        finally:
+            llm_meter.reset_context(_usage_token)
 
     def _update(
         self,

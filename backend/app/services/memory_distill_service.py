@@ -38,7 +38,7 @@ def _get_distill_llm() -> LLMClient | None:
         with _llm_lock:
             if _llm is None and not _llm_failed:
                 try:
-                    candidate = LLMClient(temperature=0.2, max_tokens=1200)
+                    candidate = LLMClient(temperature=0.2, max_tokens=1200, purpose="distill")
                 except Exception as exc:
                     logger.info("记忆蒸馏不可用（LLM 初始化失败）：%s", type(exc).__name__)
                     _llm_failed = True

@@ -64,6 +64,14 @@ def main():
             reset_compiled_graph()
         guard['lease']=(job_id,spec['run_id']) if spec.get('redis') else None
         task_trace.activate(job_id,spec['run_id'],lambda event:send('diagnostic',job_id,data=event))
+        # 成本账单归属（2.1）：子进程独立上下文，从 spec/payload 取回提交人与功能名。
+        from ..infrastructure import llm_meter
+        owner = spec.get('user_id') or payload.get('owner_id')
+        llm_meter.set_context(
+            job_id=job_id,
+            user_id=None if owner in (None, '', 'internal') else owner,
+            feature='revision' if spec['type'] == 'revision' else 'planning',
+        )
         def progress(progress,stage,message,agent=None,agent_status=None):
             task_trace.stage(stage,agent)
             if agent_status=='degraded' or stage in {'degraded','fallback_generation'}:

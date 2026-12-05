@@ -113,7 +113,7 @@ def _websearch_llm():
     model = (os.getenv("LLM_WEBSEARCH_MODEL") or "").strip()
     if not model:
         raise ToolUnavailable("未配置联网研究模型（LLM_WEBSEARCH_MODEL）")
-    client = LLMClient(model=model, temperature=0.2, max_tokens=2400)
+    client = LLMClient(model=model, temperature=0.2, max_tokens=2400, purpose="assistant")
     extra: dict[str, Any] = {}
     raw_extra = (os.getenv("LLM_WEBSEARCH_EXTRA") or "").strip()
     if raw_extra:

@@ -39,6 +39,10 @@ os.environ["PLAN_CACHE_ENABLED"] = "false"
 # 测试禁用景点实拍图拉取（分享页会批量取图）：真正测取图逻辑的用例自行开启并 mock 图源
 os.environ["ATTRACTION_IMAGE_ENABLED"] = "false"
 
+# 默认关闭 LLM 用量计量：多数用例用假客户端（__new__ 构造），若落库会把假账
+# 写进开发库，管理端账单页会混入测试噪声。计费相关用例自行置回 true。
+os.environ["LLM_METER_ENABLED"] = "false"
+
 
 def use_temp_db(testcase):
     """把 application_database 指到临时库并在测试结束销毁（防污染真实 dev DB）。"""

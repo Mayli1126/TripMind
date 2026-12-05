@@ -78,6 +78,15 @@ class Settings(BaseSettings):
     # 留空 = 全部回退 LLM_MODEL_ID。见 .env 中「按模块模型配置」备注块。
     vision_model: str = ""               # 截图攻略解析（需多模态/视觉模型，如 qwen-vl 系列）
 
+    # LLM 成本账单（2.1，仅后台可见）
+    # 单价形如 {"模型名":{"in":2,"out":8}}，单位「元/百万 token」；留空 = 未配置，
+    # 页面显示「未配置价格」，绝不按猜测价格记账。
+    llm_price_json: str = ""
+    # 预算闸门默认关（0 = 不限）。只有配置了单价才可能生效——
+    # 没有单价无法算钱，闸门不假装能拦。
+    llm_daily_budget_yuan: float = 0
+    llm_daily_budget_yuan_per_user: float = 0
+
     # Redis 配置（阶段 D：任务队列/状态/缓存/配额）
     redis_enabled: bool = False          # 总开关：false 时沿用内存任务队列
     redis_url: str = "redis://localhost:6379/0"
