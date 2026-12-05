@@ -1,5 +1,6 @@
 """plan_query_cache：候选池（请求画像 key）与天气短缓存的命中/过期/关闭行为。"""
 import json
+import os
 import unittest
 from datetime import date, timedelta
 from unittest import mock
@@ -36,7 +37,17 @@ class CandidatesKeyTests(unittest.TestCase):
         self.assertNotEqual(base, candidates_key(_request(pace="relaxed")))
 
 
+def _enable_cache(testcase):
+    """本模块专测缓存语义：局部开启（全局默认被 tests/__init__ 关闭）。"""
+    patcher = mock.patch.dict(os.environ, {"PLAN_CACHE_ENABLED": "true"})
+    patcher.start()
+    testcase.addCleanup(patcher.stop)
+
+
 class CacheRoundTripTests(unittest.TestCase):
+    def setUp(self):
+        _enable_cache(self)
+
     def test_put_get_roundtrip_and_expiry(self):
         cache_put("weather", "威海", {"weather": "晴，8℃"})
         self.assertEqual(cache_get("weather", "威海"), {"weather": "晴，8℃"})
@@ -59,6 +70,7 @@ def _fake_planner():
 
 class PoiResearchCacheTests(unittest.TestCase):
     def setUp(self):
+        _enable_cache(self)
         with application_database.connection() as db:
             db.execute("DELETE FROM plan_query_cache")
 
@@ -95,6 +107,7 @@ class PoiResearchCacheTests(unittest.TestCase):
 
 class WeatherCacheTests(unittest.TestCase):
     def setUp(self):
+        _enable_cache(self)
         with application_database.connection() as db:
             db.execute("DELETE FROM plan_query_cache")
 

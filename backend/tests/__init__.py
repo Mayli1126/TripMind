@@ -32,6 +32,10 @@ os.environ.setdefault("REDIS_ENABLED", "false")
 # 测试禁用本地向量模型（避免触发 90MB 模型下载）；向量相关测试用注入的假 embedder
 os.environ["EMBEDDING_ENABLED"] = "false"
 
+# 测试禁用规划查询缓存：缓存落 sqlite 会跨测试进程存活，命中后短路研究分支
+# （曾导致 research_fanout 的天气分支被缓存跳过）。需要缓存语义的测试自行开启。
+os.environ["PLAN_CACHE_ENABLED"] = "false"
+
 
 def use_temp_db(testcase):
     """把 application_database 指到临时库并在测试结束销毁（防污染真实 dev DB）。"""

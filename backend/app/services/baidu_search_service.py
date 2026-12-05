@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 import time
 from datetime import datetime
 from urllib.parse import urlsplit
@@ -125,22 +126,32 @@ class BaiduSearchService:
         key = hashlib.sha256((prefix + json.dumps(body, sort_keys=True, ensure_ascii=False)).encode()).hexdigest()
         now = time.time()
         day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
-        with self.database.connection() as db:
-            self._prepare(db)
-            db.execute("BEGIN IMMEDIATE")
-            cached = db.execute("SELECT payload FROM search_web_cache WHERE key=? AND expires>?", (key, now)).fetchone()
-            if cached:
-                emit("baidu_search", operation, "completed", hit=True)
-                return json.loads(cached[0])
-            used, last = self._used(db, day, provider["id"])
-            if used >= provider["daily_limit"]:
-                raise SearchBudgetExhausted("该版本已达到本项目每日上限")
-            # 两个版本共用限速，避免切换瞬间形成突发请求。
-            latest = db.execute("SELECT MAX(last_at) FROM search_provider_budget WHERE day=?", (day,)).fetchone()
-            scheduled = max(now, last + .4, (latest[0] or 0) + .4)
-            if scheduled - now > self.settings.baidu_search_timeout_seconds:
-                raise SearchUnavailable("搜索请求较多，请稍后重试")
-            db.execute("INSERT INTO search_provider_budget(day,provider,used,last_at) VALUES(?,?,?,?) ON CONFLICT(day,provider) DO UPDATE SET used=excluded.used,last_at=excluded.last_at", (day, provider["id"], used + 1, scheduled))
+        # sqlite 写锁在并发任务下会瞬时争用：重试一次，仍失败才抛出（生产与测试同受益）。
+        scheduled = None
+        for attempt in range(2):
+            try:
+                with self.database.connection() as db:
+                    self._prepare(db)
+                    db.execute("BEGIN IMMEDIATE")
+                    cached = db.execute("SELECT payload FROM search_web_cache WHERE key=? AND expires>?", (key, now)).fetchone()
+                    if cached:
+                        emit("baidu_search", operation, "completed", hit=True)
+                        return json.loads(cached[0])
+                    used, last = self._used(db, day, provider["id"])
+                    if used >= provider["daily_limit"]:
+                        raise SearchBudgetExhausted("该版本已达到本项目每日上限")
+                    # 两个版本共用限速，避免切换瞬间形成突发请求。
+                    latest = db.execute("SELECT MAX(last_at) FROM search_provider_budget WHERE day=?", (day,)).fetchone()
+                    scheduled = max(now, last + .4, (latest[0] or 0) + .4)
+                    if scheduled - now > self.settings.baidu_search_timeout_seconds:
+                        raise SearchUnavailable("搜索请求较多，请稍后重试")
+                    db.execute("INSERT INTO search_provider_budget(day,provider,used,last_at) VALUES(?,?,?,?) ON CONFLICT(day,provider) DO UPDATE SET used=excluded.used,last_at=excluded.last_at", (day, provider["id"], used + 1, scheduled))
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" in str(exc).lower() and attempt == 0:
+                    time.sleep(0.1)
+                    continue
+                raise
         # 先释放数据库事务再等待/请求，避免在网络期间锁住账号和行程写入。
         delay = scheduled - time.time()
         if delay > 0:

@@ -190,14 +190,16 @@ class TripStoreService:
             }
             from .revision_intent import dependent_days
             changed_days = dependent_days(current_plan, updated_plan, changed_days)
-            requested_orders = [[a.stable_id or a.name for a in day.attractions] for day in updated_plan.days]
+            requested_orders = [[a.name for a in day.attractions] for day in updated_plan.days]
             updated_plan = trip_quality_service.finalize_revision(
                 updated_plan,
                 request,
                 changed_days=changed_days,
                 intercity_cost_per_person=intercity_per_person,
             )
-            if [[a.stable_id or a.name for a in day.attractions] for day in updated_plan.days] != requested_orders:
+            # 顺序守卫按名称比对：客户端计划可能不带 stable_id，而 finalize 会补赋 id，
+            # 用 id 比较会把"补赋"误判成"重排"。名称序列足以发现重排与丢点。
+            if [[a.name for a in day.attractions] for day in updated_plan.days] != requested_orders:
                 raise ValueError("保存时景点顺序发生了意外变化，已取消保存，请重新生成修改建议")
             base = int(row["current_version"])
         with self._lock, self._connection() as connection:

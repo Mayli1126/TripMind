@@ -32,11 +32,14 @@ def evaluate_records(records: list[dict[str, Any]]) -> dict[str, Any]:
             bind_meals=False,  # 离线评测不调用实时 MCP 餐厅绑定，保证可重复
         )
         day_count_match = len(finalized.days) == request.travel_days
+        # 可执行 = 有计划景点且每个景点都出现在行程表里（产品已不规划餐食，
+        # 旧口径"三餐齐全"失效，2026-12-05 技术债清偿时更新）
         executable_days = sum(
             1
             for day in finalized.days
             if day.attractions
-            and {"breakfast", "lunch", "dinner"}.issubset({meal.type for meal in day.meals})
+            and {a.name for a in day.attractions}
+            <= {item.title for item in day.schedule if item.item_type == "attraction"}
         )
         metrics.append({
             "day_count_match": day_count_match,
