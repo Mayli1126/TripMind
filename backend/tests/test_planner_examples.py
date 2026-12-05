@@ -15,12 +15,30 @@ class PlannerExamplesTests(unittest.TestCase):
         from app.services.planner_arrangement_service import planner_call_options
         llm = SimpleNamespace(model='deepseek-v4.1-flash-1017', base_url='https://test.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', max_tokens=8192)
         options = planner_call_options(llm)
-        self.assertEqual(options['extra_body'], {'enable_thinking':True})
+        # 骨架分配默认关思考：实测同一请求 6505 token/38.9s → 353 token/2.5s，结构校验都通过
+        self.assertEqual(options['extra_body'], {'enable_thinking':False})
         self.assertEqual(options['response_format'], {'type':'json_object'})
         self.assertEqual(options['timeout'],180)
         llm.base_url='https://other-provider.example/v1'
         self.assertNotIn('extra_body',planner_call_options(llm))
         self.assertEqual(llm.model,'deepseek-v4.1-flash-1017')
+
+    def test_thinking_can_be_restored_per_task(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from app.services.planner_arrangement_service import planner_call_options, skeleton_invoke_options
+        llm = SimpleNamespace(model='deepseek-v4.1-flash-1017',
+                              base_url='https://test.cn-beijing.maas.aliyuncs.com/v1', max_tokens=8192)
+        with patch.dict('os.environ', {'LLM_ARRANGEMENT_THINKING': 'true'}, clear=True):
+            self.assertEqual(planner_call_options(llm)['extra_body'], {'enable_thinking': True})
+        with patch.dict('os.environ', {}, clear=True):
+            self.assertEqual(planner_call_options(llm)['extra_body'], {'enable_thinking': False},
+                             "省略参数等于服务端默认开，必须显式下发")
+            self.assertEqual(skeleton_invoke_options(llm), {'extra_body': {'enable_thinking': False}})
+        with patch.dict('os.environ', {'LLM_SKELETON_THINKING': 'true'}, clear=True):
+            self.assertEqual(skeleton_invoke_options(llm), {'extra_body': {'enable_thinking': True}})
+        other = SimpleNamespace(model='gpt-4o', base_url='https://api.openai.com/v1', max_tokens=8192)
+        self.assertEqual(skeleton_invoke_options(other), {}, "不支持的供应商不下发该字段")
 
     def test_task_budgets_are_independent_and_do_not_change_reasoning_strength(self):
         from types import SimpleNamespace
@@ -35,8 +53,11 @@ class PlannerExamplesTests(unittest.TestCase):
         self.assertEqual((match['max_tokens'],match['timeout']),(6000,90))
         self.assertEqual((plan['max_tokens'],plan['timeout']),(8192,180))
         self.assertEqual(repair['max_tokens'],7000)
+        # 默认全关思考：实测骨架 38.9s→2.5s、修复 16.7s→1.8s，结构校验都通过
+        self.assertEqual(match['extra_body'],{'enable_thinking':False})
+        self.assertEqual(repair['extra_body'],{'enable_thinking':False})
+        self.assertEqual(plan['extra_body'],{'enable_thinking':False})
         for options in [match,plan,repair]:
-            self.assertEqual(options['extra_body'],{'enable_thinking':True})
             self.assertNotIn('reasoning_effort',options)
             self.assertNotIn('thinking_budget',options['extra_body'])
 

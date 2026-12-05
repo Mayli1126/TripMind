@@ -67,6 +67,43 @@ class Arrangement(BaseModel):
     overall_suggestions: str = ""
 
 
+def _thinking_enabled(task: str) -> bool:
+    """是否让这一步显式思考——默认全部关掉，逐任务可用环境变量恢复。
+
+    实测（2026-12-05，deepseek-v4.1-flash + 3 天杭州，同一请求）：
+
+    | 步骤 | 开思考 | 关思考 |
+    |---|---|---|
+    | 骨架分配 arrangement | 6505 token / 38.9s | 353 token / 2.5s |
+    | 校验修复 repair | 2547 token / 16.7s | 209 token / 1.8s |
+
+    两步都通过结构校验，排出的行程天数/地点数一致。它们本质是受约束的分配与
+    机械修复：规则、候选和错误清单都在提示词里，思考买不到正确率，只买到等待
+    和 token。若某天出现关思考修不好的复杂冲突，用 LLM_ARRANGEMENT_THINKING /
+    LLM_SCHEMA_REPAIR_THINKING / LLM_LOCAL_REPAIR_THINKING 单独打开即可。
+    """
+    raw = (os.getenv(f"LLM_{task.upper()}_THINKING") or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _api_supports_thinking_switch(llm) -> bool:
+    """只有确认支持 enable_thinking 的端点才下发该参数，其他供应商不乱塞字段。"""
+    base_url = getattr(llm, "base_url", "")
+    model = getattr(llm, "model", "")
+    host = (urlsplit(base_url).hostname or "") if isinstance(base_url, str) else ""
+    return ((host.endswith(".maas.aliyuncs.com") or host == "dashscope.aliyuncs.com")
+            and isinstance(model, str)
+            and (model.startswith("deepseek-v4.1-flash") or model.startswith("qwen3.8")))
+
+
+def skeleton_invoke_options(llm) -> dict:
+    """不走结构化编排的骨架调用（无攻略候选时）也要显式关思考。"""
+    if not _api_supports_thinking_switch(llm):
+        return {}
+    raw = (os.getenv("LLM_SKELETON_THINKING") or "false").strip().lower()
+    return {"extra_body": {"enable_thinking": raw in {"1", "true", "yes", "on"}}}
+
+
 def planner_call_options(llm, task="arrangement"):
     """各任务独立配置输出和等待预算，不改变模型或推理强度。"""
     prefixes = {"arrangement": "LLM_PLANNER",
@@ -83,13 +120,10 @@ def planner_call_options(llm, task="arrangement"):
     if tokens <= 0 or timeout <= 0:
         raise ValueError("任务Token预算和超时必须为正数")
     options = dict(max_tokens=tokens, timeout=timeout)
-    base_url = getattr(llm, "base_url", "")
-    model = getattr(llm, "model", "")
-    host = (urlsplit(base_url).hostname or "") if isinstance(base_url, str) else ""
-    if ((host.endswith(".maas.aliyuncs.com") or host == "dashscope.aliyuncs.com")
-            and (isinstance(model, str) and (model.startswith("deepseek-v4.1-flash") or model.startswith("qwen3.8")))):
-        # 按用户要求保留思考能力；等待时间沿用客户端配置，不用快速模式的45秒限制打断推理。
-        options.update(extra_body={"enable_thinking": True}, response_format={"type": "json_object"})
+    if _api_supports_thinking_switch(llm):
+        # 显式下发 enable_thinking：这个端点的默认值是「开」，省略参数不等于关思考。
+        options.update(extra_body={"enable_thinking": _thinking_enabled(task)},
+                       response_format={"type": "json_object"})
     return options
 
 

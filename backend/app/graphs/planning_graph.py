@@ -404,11 +404,16 @@ def generate_plan_node(state: PlanningState, config: RunnableConfig) -> dict:
             # 生成行程骨架不需要工具，也不需要完整规划智能体的系统提示词。
             # 通过单次请求参数设置输出上限，避免并发修改共享客户端。
             # 推理模型会与隐藏思考共用额度，因此保留配置中的最低输出预算。
+            from ..services.planner_arrangement_service import skeleton_invoke_options
+            skeleton_options = dict(
+                max_tokens=max(planner.planner_agent.llm.max_tokens,
+                               min(16384, max(2048, request.travel_days * 450 + 512))),
+                **skeleton_invoke_options(planner.planner_agent.llm),
+            )
             skeleton_raw = planner.planner_agent.llm.invoke([
                 {'role': 'system', 'content': '只返回紧凑的行程骨架JSON，不输出推理过程、不调用工具。'},
                 {'role': 'user', 'content': skeleton_prompt},
-            ], max_tokens=max(planner.planner_agent.llm.max_tokens,
-                              min(16384, max(2048, request.travel_days * 450 + 512))))
+            ], **skeleton_options)
         else:
             skeleton_raw = planner.run_agent_fresh(planner.planner_agent, skeleton_prompt)
         # 若后续结构校验仍需修复，至少把原始骨架交给修复器，不能传空字符串。
