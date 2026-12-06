@@ -112,6 +112,12 @@ STRUCTURED_NULL_HINT = (
 )
 
 
+# strict 要求每个字段都出现，模型会为用不上的字段编内容。这几个字段只在少数场景
+# 才有值，直接从"传给模型的 schema"里剔除：pydantic 模型不动，默认值照旧，
+# 历史数据与其它写入路径不受影响，只是本次调用不再要求模型表达它们。
+_STRICT_OMIT_FIELDS = ("entry_name", "exit_name", "single_place_reason", "internal_visit_suggestions")
+
+
 def _arrangement_schema():
     """骨架编排默认套 strict schema（防键名偏移），可用环境变量关掉。
 
@@ -119,16 +125,30 @@ def _arrangement_schema():
 
     | 模式 | 结构合规 | 输出 token 中位 | 耗时中位 |
     |---|---|---|---|
-    | json_schema strict | 4/5 | 575 | 5.0s |
     | json_object | 5/5 | 185 | 1.5s |
+    | strict 全字段 | 4/5 | 575 | 5.0s |
+    | strict + null 出口 | 4/5 | 538 | 3.1s |
 
-    strict 更贵是因为它要求所有字段出现，模型会给 arrangement_reason 这类
-    可选字段编内容。既然要的是"键名不可能漂"，就接受这个成本，同时在提示词里
-    给出 null 出口（见 STRUCTURED_NULL_HINT），避免它靠编造来满足必填。
+    strict 更贵是因为它要求所有字段出现，模型会给可选字段编内容。既然要的是
+    "键名不可能漂"，就接受这个成本，同时做两件事压注水：提示词给 null 出口，
+    并把只在少数场景才有值的字段从 schema 里剔除（见 _STRICT_OMIT_FIELDS）。
     strict 只保证形状，日期、候选归属、重复等仍由 validate_arrangement 把关。
     """
     raw = (os.getenv("LLM_STRUCTURED_ARRANGEMENT") or "true").strip().lower()
-    return None if raw in {"0", "false", "no", "off"} else Arrangement.model_json_schema()
+    if raw in {"0", "false", "no", "off"}:
+        return None
+    schema = Arrangement.model_json_schema()
+    for definition in (schema.get("$defs") or {}).values():
+        properties = definition.get("properties")
+        if not isinstance(properties, dict):
+            continue
+        for name in _STRICT_OMIT_FIELDS:
+            if name in properties:
+                properties.pop(name)
+                required = definition.get("required")
+                if isinstance(required, list) and name in required:
+                    required.remove(name)
+    return schema
 
 
 def skeleton_invoke_options(llm) -> dict:
