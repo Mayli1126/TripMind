@@ -242,6 +242,47 @@ def _json_object(raw) -> dict:
     return strip_nulls(data)
 
 
+def _drop_nested_places(arrangement, candidates) -> list[str]:
+    """同一次编排里景区与其子景点只留一个，返回被剔除的候选 ID。
+
+    高德 parent_poi_id 是明确归属，不按名称或距离猜包含关系（契约 6.1 节）。
+    这里直接收敛而不是报错：报错会让整份规划失败，而"西湖 + 苏堤同时出现"
+    完全可以在代码里确定性修正——实测两次骨架都犯这个错时，用户拿到的是
+    一个 failed 任务，比多一个重复景点糟糕得多。
+
+    必去优先：子景点是必去而父景区不是时保留子景点，避免漏掉用户要求。
+    """
+    selected = {candidates[p.candidate_id].poi_id: p.candidate_id
+                for d in arrangement.days for p in d.places if p.candidate_id in candidates}
+    drop_pois = set()
+    for day in arrangement.days:
+        for place in day.places:
+            child = candidates.get(place.candidate_id)
+            if child is None:
+                continue
+            parent_id = selected.get(child.parent_poi_id or "")
+            if not parent_id or parent_id == place.candidate_id:
+                continue
+            parent = candidates.get(parent_id)
+            child_required = child.user_choice == "required"
+            parent_required = parent is not None and parent.user_choice == "required"
+            if child_required and not parent_required:
+                drop_pois.add(candidates[parent_id].poi_id)
+            else:
+                drop_pois.add(child.poi_id)
+    dropped = []
+    for day in arrangement.days:
+        kept = []
+        for place in day.places:
+            candidate = candidates.get(place.candidate_id)
+            if candidate is not None and candidate.poi_id in drop_pois:
+                dropped.append(place.candidate_id)
+                continue
+            kept.append(place)
+        day.places = kept
+    return dropped
+
+
 def validate_arrangement(raw, candidates, dates, aliases=None):
     """身份、日期、必去和父子重复等校验在修复前后完全一致。"""
     arrangement = Arrangement.model_validate(_json_object(raw))
@@ -252,9 +293,20 @@ def validate_arrangement(raw, candidates, dates, aliases=None):
             place.recommended_child_ids = [(aliases or {}).get(key, key) for key in place.recommended_child_ids]
     if [d.date for d in arrangement.days] != dates:
         raise ValueError("Planner 日期缺失、重复或顺序错误")
+    dropped = _drop_nested_places(arrangement, candidates)
+    if dropped:
+        from .planning_repair_service import record_planning_diagnostic
+        record_planning_diagnostic("nested_place_merged", dropped=dropped)
     used = [p.candidate_id for d in arrangement.days for p in d.places]
-    if len(used) != len(set(used)) or set(used) - candidates.keys():
-        raise ValueError("Planner 使用了重复或候选池外的地点")
+    repeated = sorted({key for key in used if used.count(key) > 1})
+    outside = sorted(set(used) - candidates.keys())
+    if repeated or outside:
+        # 带明细：只报"重复或候选池外"时，线上无法判断是模型编了 ID、
+        # 还是候选池被筛得太小排不下，也就无法决定该改提示词还是改过滤。
+        raise ValueError(
+            f"Planner 使用了重复或候选池外的地点（候选池{len(candidates)}个"
+            f"{'；重复' + '、'.join(repeated[:5]) if repeated else ''}"
+            f"{'；池外' + '、'.join(outside[:5]) if outside else ''}）")
     internal_ids = [key for d in arrangement.days for p in d.places for key in p.recommended_child_ids]
     if len(internal_ids) != len(set(internal_ids)):
         raise ValueError("同一内部景点被重复安排")
