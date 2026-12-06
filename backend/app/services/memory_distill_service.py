@@ -17,6 +17,7 @@ import time
 import unicodedata
 
 from ..infrastructure.llm_client import LLMClient
+from ..infrastructure.structured_output import invoke_structured
 from . import memory_store
 from .conversation_store import memories as explicit_memories
 from .preference_memory_service import normalize as normalize_text
@@ -25,6 +26,23 @@ logger = logging.getLogger("tripmind.memory_distill")
 
 MAX_ENTRIES_PER_DISTILL = 5
 MAX_EPISODIC_AGE_DAYS = 90
+
+# 蒸馏输出的契约：数组、固定字段。约束解码后这里不再需要"从文本里捞数组"。
+_DISTILL_SCHEMA = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "layer": {"type": "string", "enum": ["semantic", "episodic", "procedural"]},
+            "content": {"type": "string"},
+            "confidence": {"type": "number"},
+            "city": {"type": "string"},
+            "evidence": {"type": "string"},
+        },
+        "required": ["layer", "content", "confidence", "city", "evidence"],
+    },
+}
 
 _llm: LLMClient | None = None
 _llm_failed = False
@@ -133,7 +151,8 @@ def _run_distill(user_id: str, material: dict, explicit: list[str], layer_hint: 
         return []
     from ..harness.context import ContextBuilder
     messages = ContextBuilder().build_memory_distill_messages(material, explicit, layer_hint)
-    raw = llm.invoke(messages, max_tokens=1200)
+    raw = invoke_structured(llm, messages, schema=_DISTILL_SCHEMA,
+                            name="memory_distill", mode="text", max_tokens=1200).content
     entries = _parse_entries(raw, allowed_layers=(layer_hint,))
     written = []
     for entry in entries:

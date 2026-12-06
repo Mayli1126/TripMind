@@ -23,6 +23,7 @@ from langgraph.graph import END, START, StateGraph
 
 from ..agents.trip_planner_agent import MultiAgentTripPlanner
 from ..infrastructure.llm_client import LLMClient
+from ..infrastructure.structured_output import invoke_structured
 from ..models.patch import ManualRevisionRequest, PlanPatch
 from ..models.schemas import RevisionChange, TripPlan, TripRequest
 from ..services.patch_service import apply_plan_patch, ensure_stable_ids
@@ -273,7 +274,11 @@ def parse_instruction(
     ]
     for attempt in range(2):
         try:
-            raw = _get_patch_llm().invoke(messages, max_tokens=2200)
+            # 只要求"是合法 JSON"，不套结构契约：这里刻意保留宽容解析（兼容 planPatch
+            # 等键名变体与小模型省略字段），强约束会把兼容层变成硬失败。
+            raw = invoke_structured(_get_patch_llm(), messages,
+                                    name="revision_patch", mode="text",
+                                    max_tokens=2200).content
         except Exception as exc:
             raise RevisionParseError("service_failed", MultiAgentTripPlanner.friendly_error(exc)) from exc
         try:

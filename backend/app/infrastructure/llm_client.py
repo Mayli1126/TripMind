@@ -271,6 +271,17 @@ class LLMClient:
                          finish_reason=choice.finish_reason,
                          reasoning_content=getattr(choice.message, "reasoning_content", None))
 
+    def invoke_structured(self, messages: list[dict], *, schema: Optional[dict] = None,
+                          name: str = "structured", mode: str = "once", **kwargs: Any):
+        """按 JSON Schema 约束解码，失败逐级降级（见 structured_output 模块）。
+
+        单独成方法而不是塞进 invoke：降级会多发请求、且要区分"参数不被支持"与
+        "网络超时"，普通文本调用不该承担这层判断。
+        """
+        from .structured_output import invoke_structured as _invoke_structured
+
+        return _invoke_structured(self, messages, schema=schema, name=name, mode=mode, **kwargs)
+
     # 兼容旧调用名
     def complete(self, messages: list[dict], **kwargs: Any) -> str:
         return self.invoke(messages, **kwargs)

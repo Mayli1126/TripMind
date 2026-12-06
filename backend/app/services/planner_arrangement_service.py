@@ -14,6 +14,7 @@ from ..harness.context import (ARRANGEMENT_INSTRUCTION, PARENT_VISIT_POLICY,
                                build_planner_messages,
                                build_repair_instruction)
 from .planner_examples import INITIAL_EXAMPLE
+from ..infrastructure.structured_output import invoke_structured, strip_nulls, structured_enabled
 
 
 class PlaceSlot(BaseModel):
@@ -99,6 +100,11 @@ def _api_supports_thinking_switch(llm) -> bool:
             and (model.startswith("deepseek-v4.1-flash") or model.startswith("qwen3.8")))
 
 
+def _use_structured_schema(llm) -> bool:
+    """只在确认支持该端点的供应商上启用 schema 解码；其余仍走旧路径。"""
+    return structured_enabled() and _api_supports_thinking_switch(llm)
+
+
 def skeleton_invoke_options(llm) -> dict:
     """不走结构化编排的骨架调用（无攻略候选时）也要显式关思考。"""
     if not _api_supports_thinking_switch(llm):
@@ -125,8 +131,7 @@ def planner_call_options(llm, task="arrangement"):
     options = dict(max_tokens=tokens, timeout=timeout)
     if _api_supports_thinking_switch(llm):
         # 显式下发 enable_thinking：这个端点的默认值是「开」，省略参数不等于关思考。
-        options.update(extra_body={"enable_thinking": _thinking_enabled(task)},
-                       response_format={"type": "json_object"})
+        options.update(extra_body={"enable_thinking": _thinking_enabled(task)})
     return options
 
 
@@ -141,14 +146,23 @@ def invoke_planner(llm, instruction, payload, *, example=None, task="arrangement
     messages = build_planner_messages(instruction, payload, example)
     from .planning_repair_service import record_planning_diagnostic
     record_planning_diagnostic("planner_input", task=task, payload=payload)
-    # 兼容测试替身与旧客户端；真实客户端同时保留结束原因，不能把截断误判成随机格式错。
-    once = getattr(type(llm), "invoke_result_once", None)
-    structured = getattr(type(llm), "invoke_result", None)
-    if callable(once):
-        result = llm.invoke_result_once(messages, **options)
+    # 首选用 schema 约束解码：结构错误在解码阶段就被排除，不再依赖事后正则修复。
+    # 供应商不支持该参数时，structured_output 内部会降级到 json_object / 纯文本。
+    result = None
+    if _use_structured_schema(llm):
+        call = invoke_structured(llm, messages, schema=Arrangement.model_json_schema(),
+                                 name=f"plan_{task}", mode="once", **options)
+        raw = call.content
+        result = call.result if not isinstance(call.result, str) else None
     else:
-        result = llm.invoke_result(messages, max_tokens=options["max_tokens"]) if callable(structured) else None
-    raw = result.content if result is not None else llm.invoke(messages, max_tokens=options["max_tokens"])
+        # 兼容测试替身与旧客户端；真实客户端同时保留结束原因，不能把截断误判成随机格式错。
+        once = getattr(type(llm), "invoke_result_once", None)
+        structured = getattr(type(llm), "invoke_result", None)
+        if callable(once):
+            result = llm.invoke_result_once(messages, **options)
+        else:
+            result = llm.invoke_result(messages, max_tokens=options["max_tokens"]) if callable(structured) else None
+        raw = result.content if result is not None else llm.invoke(messages, max_tokens=options["max_tokens"])
     usage = getattr(getattr(result, "raw", None), "usage", None) if result is not None else None
     record_planning_diagnostic("planner_output", task=task, elapsed_seconds=round(perf_counter()-started, 3), raw=raw[:50000], finish_reason=result.finish_reason if result else None,
         reasoning_chars=len(getattr(result, "reasoning_content", None) or "") if result else 0,
@@ -161,9 +175,24 @@ def invoke_planner(llm, instruction, payload, *, example=None, task="arrangement
     return re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip())
 
 
+def _json_object(raw) -> dict:
+    """取对象正文：容忍 ```json 围栏与前后杂文本，可空字段的 null 交给 pydantic 默认值。"""
+    text = (raw or "").strip()
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        start, end = text.find("{"), text.rfind("}")
+        if start < 0 or end <= start:
+            raise
+        data = json.loads(text[start:end + 1])
+    if not isinstance(data, dict):
+        raise ValueError("Planner 输出不是 JSON 对象")
+    return strip_nulls(data)
+
+
 def validate_arrangement(raw, candidates, dates, aliases=None):
     """身份、日期、必去和父子重复等校验在修复前后完全一致。"""
-    arrangement = Arrangement.model_validate_json(raw)
+    arrangement = Arrangement.model_validate(_json_object(raw))
     for day in arrangement.days:
         for place in day.places:
             # 兼容旧调用方完整ID；无论哪种写法，后续都必须属于本轮完整候选池。
