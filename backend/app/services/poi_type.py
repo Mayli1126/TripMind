@@ -27,13 +27,25 @@ from typing import Any
 PLAYABLE_PREFIXES = ("11",)
 
 # 其余都得看细分码，因为泛化码会把社区设施放进来：
-# 1401 博物馆/展览馆（"浙江博物馆"140100 放行，但"新时代文明实践站"140000 是泛化码，拦）
+# 1401 博物馆（"浙江博物馆"140100）
+# 1404 美术馆（"浙江美术馆"140400）
+# 1406 科技馆（"浙江省科技馆"140600）
 # 0805 休闲场所/游乐场（"上海迪士尼乐园"080501 放行，但"体育休闲服务场所"080000 拦）
 # 1901/1902 自然地名（山、河、湖——"京杭大运河杭州段"是 190204）
 # 1907 热点地名（"河坊街"的合格条目落在这一段）
 # 0610 特色商业街/步行街（宽窄巷子、春熙路、回民街、田子坊）
+# 不放：1405 图书馆、080603 剧场——不是行程景点。
 # 若发现合法类别被误杀，在这里补细分码，不要退回到"整段放行"。
-PLAYABLE_SEGMENTS = ("1401", "0805", "1901", "1902", "1907", "0610")
+PLAYABLE_SEGMENTS = ("1401", "1404", "1406", "0805", "1901", "1902", "1907", "0610")
+
+# 类别码对、实际却是管理或服务设施的名称特征。
+# 高德把"杭州西湖风景名胜区管理委员会"归进 110200 风景名胜，而 110200 同时
+# 也是"九溪烟树""西湖风景区-苏堤"这类真景点的码，无法按细分码区分，只能看名称。
+SERVICE_NAME_WORDS = (
+    "管理委员会", "管委会", "管理局", "管理处", "管理中心",
+    "游客服务中心", "售票处", "售票点", "停车场", "派出所",
+    "卫生室", "卫生服务站", "文创店", "便利店", "小卖部",
+)
 
 # 餐饮类别码：用户明确要美食时放行，否则"桐乡乌镇咬强羊"会被当成景点排进行程。
 FOOD_PREFIX = "05"
@@ -82,6 +94,10 @@ def is_playable_type(type_code: str, type_text: str = "", *, allow_food: bool = 
 def is_playable_poi(poi: Any, *, allow_food: bool = False) -> bool:
     """同时接受 POIInfo（type）与 PlaceHit（category 存业态文字）。"""
     if poi is None:
+        return False
+    name = str(getattr(poi, "name", "") or "")
+    # 名称否决要先于类别判定：管委会的类别码就是"风景名胜"。
+    if any(word in name for word in SERVICE_NAME_WORDS):
         return False
     type_text = getattr(poi, "type", "") or getattr(poi, "category", "")
     return is_playable_type(getattr(poi, "type_code", ""), type_text, allow_food=allow_food)
