@@ -399,7 +399,12 @@ def generate_plan_node(state: PlanningState, config: RunnableConfig) -> dict:
                 elif isinstance(exc, (ValueError, KeyError)):
                     details["reason"] = str(exc)[:800]
                 record_planning_diagnostic("initial_planner_rejected", **details)
-                raise TourismResearchError("Planner 编排结构校验失败，未切换为未经核验的整份重生成", details) from None
+                # 失败原因拼进消息：诊断 sink 只在测试与特定流程挂载，
+                # 线上这条路径原来只剩"结构校验失败"，无法判断是哪条约束拦下的。
+                reason = details.get("reason") or str(details.get("validation_errors") or "")[:300]
+                raise TourismResearchError(
+                    "Planner 编排结构校验失败，未切换为未经核验的整份重生成"
+                    + (f"：{reason}" if reason else ""), details) from None
         elif get_settings().skeleton_direct_enabled and hasattr(planner.planner_agent, 'llm'):
             # 生成行程骨架不需要工具，也不需要完整规划智能体的系统提示词。
             # 通过单次请求参数设置输出上限，避免并发修改共享客户端。

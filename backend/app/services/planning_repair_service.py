@@ -1,10 +1,11 @@
 """一次有界修复：模型只返回可修改日期的地点顺序，代码应用和检查。"""
+import json
 from collections import Counter
 from typing import Literal
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .planner_arrangement_service import invoke_planner, PlaceSlot, PARENT_VISIT_POLICY, apply_internal_visit
 from .day_pipeline_service import candidate_to_attraction
@@ -32,10 +33,29 @@ def record_planning_diagnostic(stage, **data):
         sink(dict(stage=stage, **data))
 
 
+def _reject_detail(details) -> str:
+    """把拒绝原因压成一行可判读文本，供任务日志定位。
+
+    只改日志详略，不参与判定："未通过范围校验"本身没有信息量。
+    """
+    if not isinstance(details, dict):
+        return str(details)[:200]
+    for key in ("reason", "error_type", "error"):
+        value = details.get(key)
+        if value:
+            return str(value)[:200]
+    rows = details.get("scope_violations") or (details.get("feedback") or {}).get("conflicts") or []
+    labels = [f"{row.get('type', '')}@{row.get('date') or row.get('place_id', '')}"
+              for row in rows if isinstance(row, dict)]
+    return "; ".join(labels)[:200]
+
+
 class RepairDay(BaseModel):
     model_config = ConfigDict(extra="forbid")
     date: str
-    ordered_place_ids: list[str]
+    # 省略视为"这一天不改"：应用前会用该天原有顺序补齐。模型经常把"不动"
+    # 表达成只给 date + 理由，之前必填会让整轮修复作废。
+    ordered_place_ids: list[str] = Field(default_factory=list, max_length=24)
     additional_places: list[PlaceSlot] = Field(default_factory=list, max_length=8)
     arrangement_reason: str | None = Field(default=None, max_length=500)
     single_place_reason: str | None = Field(default=None, max_length=300)
@@ -63,6 +83,36 @@ class RepairArrangement(BaseModel):
     duration_updates: list[DurationUpdate] = Field(default_factory=list, max_length=24)
     omitted_place_ids: list[str] = Field(default_factory=list, max_length=24)
     internal_visit_updates: list[InternalVisitUpdate] = Field(default_factory=list, max_length=24)
+
+
+def _declared_only(data, model):
+    """只保留模型声明过的字段，其余原样丢弃。"""
+    if not isinstance(data, dict):
+        return data
+    allowed = set(model.model_fields)
+    return {key: value for key, value in data.items() if key in allowed}
+
+
+def parse_repair_output(raw: str) -> RepairArrangement:
+    """宽容解析局部修复输出：剥离协议外字段，结构与缺字段错误照报。
+
+    小模型会顺带输出它在骨架编排里习惯的字段——线上两次修复就是这么丢的：
+    先是顶层 `overall_suggestions`（10 个 extra_forbidden），再是每天里的
+    `theme`（6 个），一次都过不了 `extra="forbid"` 直接判废。
+    逐个字段去补声明只能追着跑，所以这里统一剥离未声明字段；已声明字段的
+    值不改写、必填字段缺失仍然报错，宽容只到"多余字段"为止。
+    """
+    try:
+        return RepairArrangement.model_validate_json(raw)
+    except ValidationError:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise
+        cleaned = _declared_only(data, RepairArrangement)
+        days = cleaned.get("days")
+        if isinstance(days, list):
+            cleaned["days"] = [_declared_only(day, RepairDay) for day in days]
+        return RepairArrangement.model_validate(cleaned)
 
 
 def key_point_summary(attraction, candidates_by_poi: dict) -> str:
@@ -109,7 +159,12 @@ def repair_planning_once(plan, request, llm, *, intercity_cost=0):
     def reject(message, details):
         record_planning_diagnostic("rejected", message=message, details=details)
         from ..infrastructure.task_trace import emit
-        emit("planning_repair", "validation", "rejected", reason=message)
+        # 带上具体原因：只说"未通过范围校验"无法区分是冻结日被改、锁定地点
+        # 被移动，还是全局信息越界，线上没法据此调整提示词。
+        # 任务事件只透出白名单字段，所以原因拼进 reason 而不是新增字段。
+        detail = _reject_detail(details)
+        emit("planning_repair", "validation", "rejected",
+             reason=f"{message}（{detail}）" if detail else message)
         # 补充是可选优化，失败时保留已可执行的原计划；原有硬冲突不能降格成成功。
         if initial.conflicts:
             raise TourismResearchError(message, details)
@@ -168,20 +223,30 @@ def repair_planning_once(plan, request, llm, *, intercity_cost=0):
         "优先采用nearby_dates包含目标日的候选；交通参考已由程序查询或标记估算，不能在编排中任意忽略。"
         + PARENT_VISIT_POLICY +
         "已有父景区可用internal_visit_updates填写place_id、recommended_child_ids和internal_visit_suggestions来补充介绍；"
-        "只补充内部玩法不能冒充增加独立景点，也不能把同一时长重复计算。不为凑数绕路，轻松日允许留白；没有合适候选时可不新增。"
+        "只补充内部玩法不能冒充增加独立景点，也不能把同一时长重复计算。不为凑数绕路；轻松日可以少排，"
+        "但每天都必须把该天原有地点ID列进ordered_place_ids，不新增即可，不能整天留空。"
         "冻结日期不得输出。仅安排顺序与建议分钟数，不安排几点到几点；每日参考量是软提示，不是截止时刻。"
         "偏紧时可调整可修改日期之间的组合；除前述明确登记的可选点替换外不得删点，不得压缩用户时长；无法改善则保留并提示。"
         '只返回JSON：{"days":[{"date":"可修改日期","ordered_place_ids":["原有地点ID或新增候选ID"],'
         '"additional_places":[{"candidate_id":"备用候选ID","duration_minutes":90}],'
         '"arrangement_reason":"地点组合理由","single_place_reason":"一天只选一处时说明理由"}],'
         '"duration_updates":[{"place_id":"允许重新估时的原有ID","duration_minutes":180,"visit_mode":"classic","reason":"重新估时依据"}]}。'
-        '可另带omitted_place_ids列表，默认空；无新增或无时长调整时对应列表为空，新增ID必须同时出现在顺序和additional_places中。', payload,
+        '可另带omitted_place_ids列表，默认空；无新增或无时长调整时对应列表为空，新增ID必须同时出现在顺序和additional_places中。'
+        '每个可修改日期都要给出date；ordered_place_ids列出该天原有地点ID的完整顺序，某天完全不动时可省略。'
+        '只输出上述字段，不额外输出overall_suggestions、summary这类说明性字段。', payload,
         example=REPAIR_EXAMPLE, task="local_repair")
     except Exception as exc:
         return reject("局部修复模型调用失败，未采用未经校验的修改", {"error_type":type(exc).__name__})
     record_planning_diagnostic("model_output", raw=raw[:50000])
     try:
-        repair = RepairArrangement.model_validate_json(raw)
+        repair = parse_repair_output(raw)
+        # 省略 ordered_place_ids 的一天按"不改"处理：模型常用"只给日期和理由"
+        # 表达不动，硬要求必填会让整轮修复作废。显式给了空数组则是另一回事——
+        # 那是在要求清空这一天，仍然交给下面的空白日期检查拒绝。
+        original_order = {d.date: [a.stable_id for a in d.attractions] for d in original.days}
+        for day in repair.days:
+            if "ordered_place_ids" not in day.model_fields_set:
+                day.ordered_place_ids = list(original_order.get(day.date, []))
         returned = [d.date for d in repair.days]
         if len(returned) != len(set(returned)) or set(returned) != editable:
             raise ValueError("模型越界或遗漏可修改日期")
@@ -273,7 +338,10 @@ def repair_planning_once(plan, request, llm, *, intercity_cost=0):
         validate_recommendation_groups(group_pool, [a.poi_id for d in proposed.days for a in d.attractions if a.poi_id in group_pool])
         violations = validate_repair_scope(original, proposed, feedback)
         if violations:
-            raise ValueError("修复触碰冻结内容")
+            # 带上具体越界项：只抛一句"触碰冻结内容"后面无法判断是冻结日被改、
+            # 锁定地点被移动，还是全局信息越界。
+            raise ValueError("修复触碰冻结内容：" + "；".join(
+                f"{v.type}@{v.date}{'/' + v.place_id if v.place_id else ''}" for v in violations[:3]))
     except (ValueError, KeyError) as exc:
         return reject("局部修复未通过范围校验，未采用模型改动", {"reason": str(exc), "feedback": feedback.model_dump(mode="json")})
     changed = {i for i, d in enumerate(proposed.days) if d.date in editable}
