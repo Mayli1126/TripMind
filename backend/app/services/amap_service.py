@@ -5,6 +5,7 @@ from typing import List, Dict, Any, Optional, TYPE_CHECKING
 from ..config import get_settings
 from ..models.schemas import Location, POIInfo, WeatherInfo, TransportationOption
 from ..infrastructure.applog import get_logger
+from .poi_type import is_playable_poi
 import json
 import random
 import re
@@ -38,6 +39,10 @@ _POI_INFLIGHT: dict[str, threading.Event] = {}
 _AMAP_POI_MIN_INTERVAL_SECONDS = 0.28
 _AMAP_RATE_LOCK = threading.Lock()
 _AMAP_NEXT_REQUEST_AT = 0.0
+
+# 旅游检索取几条候选：高德排序的第一条经常不是景点，只取 1 条会取错条目。
+# 这里多取几条在同一请求内按类别筛，不额外产生请求开销。
+_TOURISM_POI_PAGE_SIZE = 5
 
 
 class AmapRateLimitError(RuntimeError):
@@ -439,9 +444,20 @@ class AmapService:
                 if finished is not None:
                     finished.set()
 
-    def search_tourism_pois(self, keywords: str, city: str) -> List[POIInfo]:
-        """规划专用：只取高德排序第一条并保留坐标，其他搜索入口不受影响。"""
-        return self._search_poi_cached_direct(keywords, city, True, limit=1)[:1]
+    def search_tourism_pois(self, keywords: str, city: str, *, allow_food: bool = False) -> List[POIInfo]:
+        """规划专用：取前若干条，返回第一条类别可游玩的地图结果。
+
+        原先只取高德排序第一条，但第一条经常是路名、公交站或同名公司：
+        "苏堤"首条是 `190301 道路名`（无父景区），第三条 `110200 风景名胜`
+        才带 parent=西湖；"苏州园林项目部"首条是 `170200 公司企业` 而同城校验
+        挡不住它。多取几条按类别筛，才能同时拿到正确条目和父子关系。
+        一条都不合格就返回空，宁缺勿脏。
+
+        allow_food: 该条推荐本身是餐饮（候选 category=food）时放行餐饮类别，
+        否则"想吃什么"这类推荐会被整体筛掉。
+        """
+        pois = self._search_poi_cached_direct(keywords, city, True, limit=_TOURISM_POI_PAGE_SIZE)
+        return [poi for poi in pois if is_playable_poi(poi, allow_food=allow_food)][:1]
 
     def search_hotel_pois(self, keywords: str, city: str) -> List[POIInfo]:
         """酒店快速路径：单页、一次尝试、五秒网络超时，不查详情。"""

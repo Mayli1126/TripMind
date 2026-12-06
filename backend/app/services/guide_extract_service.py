@@ -17,6 +17,7 @@ from ..models.candidate import CandidatePlace
 from ..models.guide import ExtractedPlace, GuideDocument, GuideFact
 from .candidate_pool_service import make_candidate_id
 from .place_resolver import resolve_place
+from .poi_type import is_playable_poi
 # 债 10：提示词版本中央登记表。修改本文件两个提示词正文时必须同步把
 # prompt_templates.PROMPT_VERSIONS 里的对应项 +1，否则诊断事件里的
 # prompt_version 无法对账。
@@ -263,7 +264,7 @@ def _search_poi(name: str, city: str):
     检索与"精确同名优先"规则在 place_resolver 统一实现；这里只做模型转换，
     同时保留函数名作为测试与调用方的最小接缝。
     """
-    hit = resolve_place(name, city)
+    hit = resolve_place(name, city, prefer_playable=True)
     return hit.to_poi_info() if hit is not None else None
 
 
@@ -274,6 +275,11 @@ def verify_extracted_place(place: ExtractedPlace, city: str, source_ref: str) ->
     """
     aliases = list(place.aliases)
     poi = _search_poi(place.name, city) if city else None
+    # 类别兜底：检索层已优先挑可游玩条目，但测试替身和"用户明确要吃的地方"
+    # 仍可能给出非景点记录。不合格就按未核实处理——不给坐标，它就不会进入
+    # 路线计算，也不会被 Planner 排进行程（"苏州园林项目部"就是这么漏进去的）。
+    if poi is not None and not is_playable_poi(poi, allow_food=place.category == "food"):
+        poi = None
     if poi is not None and poi.name != place.name:
         aliases.append(place.name)
     verified = poi is not None

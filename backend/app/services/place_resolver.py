@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from ..models.schemas import Attraction, Location, POIInfo
+from .poi_type import is_playable_poi
 
 # 物化地点时的默认值：检索层不知道用户想玩多久，给一个中性默认，
 # 真实时长由候选数据或收尾阶段覆盖。
@@ -100,11 +101,17 @@ class PlaceHit:
         )
 
 
-def resolve_place(name: str, city: str, *, citylimit: bool = True) -> Optional[PlaceHit]:
+def resolve_place(name: str, city: str, *, citylimit: bool = True,
+                  prefer_playable: bool = False) -> Optional[PlaceHit]:
     """按名称在指定城市解析地点。
 
     规则保持既有行为：名称完全一致优先，其次取第一条结果。
     检索异常与空结果都按"没查到"处理——地图故障不能被当成"确认存在"。
+
+    prefer_playable=True 时只接受类别可游玩的条目（见 poi_type）：
+    高德同名结果里常有"道路名/公交站/同名公司"排在前面，攻略提取若取第一条，
+    会把"河坊街"解析成 `190301 道路名`、把"苏州园林项目部"当景点。
+    通用解析（打补丁、酒店回查）保持默认，不改变既有行为。
     """
     if not name or not city:
         return None
@@ -117,4 +124,11 @@ def resolve_place(name: str, city: str, *, citylimit: bool = True) -> Optional[P
     if not results:
         return None
     exact = next((poi for poi in results if getattr(poi, "name", None) == name), None)
+    if prefer_playable:
+        ordered = ([exact] if exact is not None else []) + [poi for poi in results if poi is not exact]
+        for poi in ordered:
+            if is_playable_poi(poi):
+                return PlaceHit.from_poi(poi, exact=poi is exact)
+        # 一个合格条目都没有：当作没查到，不拿路名或公司冒充景点。
+        return None
     return PlaceHit.from_poi(exact if exact is not None else results[0], exact=exact is not None)

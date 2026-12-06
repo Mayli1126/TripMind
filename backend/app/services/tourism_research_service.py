@@ -163,7 +163,9 @@ def research_tourism(request, search=None, amap=None, *, supplement_context=None
     # 每个推荐只保留高德首条；不增加备选，也不再要求Planner在同名记录中二选一。
     def lookup(proposal):
         try:
-            return amap.search_tourism_pois(proposal.name, request.city)[:1]
+            # 多取几条按类别筛出首条合格景点：高德首条常是路名/公交站/同名公司。
+            return amap.search_tourism_pois(proposal.name, request.city,
+                                            allow_food=proposal.category == "food")[:1]
         except Exception:
             return []
     with ThreadPoolExecutor(max_workers=3) as pool:
