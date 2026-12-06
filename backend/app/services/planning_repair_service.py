@@ -144,7 +144,7 @@ def repair_planning_once(plan, request, llm, *, intercity_cost=0):
     backups = {c.candidate_id: c for c in request.candidate_places if c.is_usable_for_routing()
                and c.user_choice != "excluded" and c.city == request.city and c.candidate_id not in used_ids
                and c.poi_id not in used_pois}
-    underfilled = {w.date for w in initial.soft_warnings if w.type == "underfilled_day"}
+    underfilled = {w.date for w in initial.soft_warnings if w.type in {"underfilled_day", "empty_day"}}
     # 交通偏多或总量偏紧只提示用户比较交通，不单独触发模型重排。
     reviews = {w.date for w in initial.soft_warnings if w.type in {"single_place_review", "route_backtracking"}}
     supplement_dates = underfilled | {w.date for w in initial.soft_warnings if w.type in {"single_place_review"}}
@@ -153,7 +153,11 @@ def repair_planning_once(plan, request, llm, *, intercity_cost=0):
     if not initial.conflicts and not underfilled and not reviews:
         return original, initial, False
     if not initial.conflicts and not backups and not reviews:
-        original.warnings.append("当天安排偏空，但已核验备用候选不足，保留自由活动，不追加搜索或编造地点。")
+        if any(w.type == "empty_day" for w in initial.soft_warnings):
+            # 空天不能说成"保留自由活动"：那不是用户要的，是系统补不出来。
+            original.warnings.append("有整天未能补到可核验地点，已留空；可换个说法或导入一篇攻略再试。")
+        else:
+            original.warnings.append("当天安排偏空，但已核验备用候选不足，保留自由活动，不追加搜索或编造地点。")
         return original, initial, False
 
     def reject(message, details):
@@ -286,8 +290,15 @@ def repair_planning_once(plan, request, llm, *, intercity_cost=0):
                 from .route_optimizer import RouteOptimizer
                 anchors = [inventory[key] for key in day.ordered_place_ids if key in inventory]
                 if not anchors:
-                    # 整日可选点被替换时，用该日原地点核对附近范围，不能因“没有保留点”一律拒绝。
+                    # 整日可选点被替换时，用该日原地点核对附近范围，不能因"没有保留点"一律拒绝。
                     anchors = next(d.attractions for d in original.days if d.date == day.date)
+                if not anchors:
+                    # 该天本来是空的（父子收敛删干净了）：借相邻天做锚点，
+                    # 一律拒绝的话，空天永远补不进去。
+                    from .planning_supplement_service import neighbour_attractions
+                    day_list = list(original.days)
+                    index = next(i for i, item in enumerate(day_list) if item.date == day.date)
+                    anchors = neighbour_attractions(day_list, index, limit=8)
                 if not anchors or not any(RouteOptimizer.distance(candidate.location,
                     a.route_exit.location if a.route_exit else a.location) <= 5 for a in anchors):
                     raise ValueError("新增地点不在当天保留地点附近，不为凑数跨区绕路")
@@ -357,7 +368,7 @@ def repair_planning_once(plan, request, llm, *, intercity_cost=0):
     if violations or final_feedback.conflicts:
         return reject("一次局部修复后仍有冲突，需确认取舍，未生成已完成行程", dict(
             scope_violations=[v.model_dump(mode="json") for v in violations], feedback=final_feedback.model_dump(mode="json")))
-    quality_types = {"underfilled_day", "excessive_transit", "overloaded_day", "single_place_review", "route_backtracking"}
+    quality_types = {"underfilled_day", "empty_day", "excessive_transit", "overloaded_day", "single_place_review", "route_backtracking"}
     if not initial.conflicts and sum(w.type in quality_types for w in final_feedback.soft_warnings) > sum(w.type in quality_types for w in initial.soft_warnings):
         return reject("补充造成更多偏空或长通勤问题，保留原行程", final_feedback.model_dump(mode="json"))
     record_planning_diagnostic("accepted", feedback=final_feedback.model_dump(mode="json"))

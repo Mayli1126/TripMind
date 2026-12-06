@@ -10,7 +10,7 @@ class PlanningConflict(BaseModel):
         "unscheduled_place", "duplicate_place", "date_mismatch", "invalid_time", "time_overlap",
         "time_overflow", "opening_hours", "reservation_conflict", "return_conflict", "missing_data",
         "frozen_change", "locked_place_change",
-        "underfilled_day", "route_backtracking",
+        "underfilled_day", "empty_day", "route_backtracking",
         "single_place_review", "excessive_transit", "overloaded_day",
     ]
     date: str

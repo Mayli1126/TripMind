@@ -98,15 +98,6 @@ def runtime_diagnostics(request: Request):
     return operational_snapshot()
 
 
-@admin_router.get('/search/quota')
-def search_quota(request: Request):
-    """管理员读取搜索额度；只读本地账本，不调用百度服务。"""
-    if current_user(request)['role'] != 'admin':
-        raise HTTPException(403, '需要管理员权限')
-    from ...services.baidu_search_service import BaiduSearchService
-    return BaiduSearchService().quota_status()
-
-
 def _require_admin(request: Request) -> None:
     """死信管理路由复用的显式校验（与中间件双重防护，语义同 runtime_diagnostics）。"""
     if current_user(request)['role'] != 'admin':

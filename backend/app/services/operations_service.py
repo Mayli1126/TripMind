@@ -68,11 +68,6 @@ def operational_snapshot():
     from ..infrastructure.task_trace import process_metrics
     from .http_metrics import http_metrics
     runtime = runtime_status()
-    from .baidu_search_service import BaiduSearchService
-    try:
-        search_quota = BaiduSearchService().quota_status()
-    except Exception as exc:
-        search_quota = {"available": False, "error_type": type(exc).__name__}
     queues = queue_snapshot()
     warnings = deployment_warnings(runtime)
     # 死信积压告警（债 2）：以前 dead_letters 只是快照里的一个数字，没人盯；

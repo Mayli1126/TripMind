@@ -23,7 +23,16 @@ from zoneinfo import ZoneInfo
 
 from ..infrastructure.database import application_database
 from ..infrastructure.task_trace import emit
-from .baidu_search_service import safe_source_url
+from urllib.parse import urlsplit
+
+
+def safe_source_url(value: str) -> bool:
+    """只保存网页地址；应用不主动抓取结果 URL，避免执行网页中的内容。"""
+    try:
+        parsed = urlsplit(value)
+        return parsed.scheme in {"https", "http"} and bool(parsed.hostname) and not parsed.username
+    except ValueError:
+        return False
 
 
 class ToolUnavailable(RuntimeError):

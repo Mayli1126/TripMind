@@ -44,7 +44,9 @@ def build_planner_context(request, context, candidates, capacities, schema):
             if group["id"] not in groups:
                 groups[group["id"]] = dict(id=f"G{len(groups)+1}", recommendation=group["name"], options=[])
             groups[group["id"]]["options"].append(short[key])
-        if c.match_evidence.get("method") == "amap_group_candidates":
+        # 两种方法都表示"这条记录是高德返回的"：地图类别与地址都要交给 Planner，
+        # 用来辨认首条结果（联网提名换成模型提名后 method 变了，这里不能跟着漏）。
+        if c.match_evidence.get("method") in {"amap_group_candidates", "llm_named_amap_verified"}:
             place["map_type"] = c.match_evidence.get("map_category", "")
             place["address"] = c.address
         if c.parent_poi_id in poi_aliases:

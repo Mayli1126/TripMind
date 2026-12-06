@@ -205,9 +205,9 @@ def poi_research_node(state: PlanningState, config: RunnableConfig) -> dict:
     planner.report_progress(
         callback, 12, "parallel_research", "景点 Agent 已开始工作", "attractions", "running"
     )
-    from ..services.baidu_search_service import BaiduSearchService
-    if not request.candidate_places and BaiduSearchService().configured:
-        planner.report_progress(callback, 16, "tourism_search", "正在联网搜索并生成逐日草案", "attractions", "running")
+    from ..services import place_nomination_service as nomination
+    if not request.candidate_places and nomination.available():
+        planner.report_progress(callback, 16, "tourism_search", "正在提名候选地点并核对位置", "attractions", "running")
         # 候选池缓存（请求画像维度）：命中只省"找资料"，高德物化核对照常执行。
         # 走 cache_get_or_load：同 key 并发只跑一次联网研究，空结果记短期 negative。
         from ..services.plan_cache_service import cache_get_or_load, candidates_key
@@ -482,8 +482,9 @@ def generate_plan_node(state: PlanningState, config: RunnableConfig) -> dict:
         # 联网草案不含酒店名时，也使用同一批真实候选回填坐标与地址。
         bind_hotels_to_plan(trip_plan, request, context["hotel_candidates"])
     if researched:
-        enforce_researched_plan(trip_plan, context["tourism_candidates"])
-        trip_plan.warnings.append("景点依据来自百度联网搜索并经高德核对；推荐理由不等于营业时间、预约或门票已实时核实。")
+        enforce_researched_plan(trip_plan, context["tourism_candidates"],
+                                allow_empty_dates={d.date for d in trip_plan.days if not d.attractions})
+        trip_plan.warnings.append("景点由模型提名并经高德核对位置；推荐理由是 AI 参考，不等于营业时间、预约或门票已核实。")
     trip_plan.warnings.extend(state.get("warnings", []))
     return {
         "plan": trip_plan,
@@ -721,7 +722,8 @@ def finalize_plan_node(state: PlanningState, config: RunnableConfig) -> dict:
         preserve_arrangement="tourism_candidates" in context,
     )
     if "tourism_candidates" in context:
-        enforce_researched_plan(trip_plan, context["tourism_candidates"])
+        enforce_researched_plan(trip_plan, context["tourism_candidates"],
+                                allow_empty_dates={d.date for d in trip_plan.days if not d.attractions})
         from ..services.planning_supplement_service import supplement_candidates_once
         request = supplement_candidates_once(trip_plan, request)
         # 扩充的是系统候选池，最终校验必须使用同一池，不能把合法新增误判为越界。
@@ -737,7 +739,14 @@ def finalize_plan_node(state: PlanningState, config: RunnableConfig) -> dict:
         )
         if repaired:
             trip_plan.planning_iterations = 2
-        enforce_researched_plan(trip_plan, context["tourism_candidates"])
+        still_empty = [d for d in trip_plan.days if not d.attractions]
+        if still_empty:
+            # 补位与补搜都试过了：交付出带空天的行程并说清楚，不再整单失败。
+            trip_plan.warnings.append(
+                "第 " + "、".join(str(d.day_index + 1) for d in still_empty)
+                + " 天未能补到可核验地点，已留空；可换个说法或导入一篇攻略再试。")
+        enforce_researched_plan(trip_plan, context["tourism_candidates"],
+                                allow_empty_dates={d.date for d in trip_plan.days if not d.attractions})
     # 总体建议：收尾时基于完整行程（含预算/天气/交通约束）重写为多条实用贴士；
     # 失败保留骨架阶段的两三句话原文，绝不影响主流程出结果
     planner.report_progress(callback, 96, "tips", "正在根据完整行程整理出行建议")
@@ -905,8 +914,8 @@ def run_planning_graph(
         planner.report_progress(progress_callback, 97, "tourism_rejected", str(exc))
         raise
     except Exception as exc:
-        from ..services.baidu_search_service import BaiduSearchService
-        if not request.candidate_places and BaiduSearchService().configured:
+        from ..services import place_nomination_service as nomination
+        if not request.candidate_places and nomination.available():
             # 收尾等其他节点异常也不能把已启用的核验模式降级成未验证参考计划。
             raise TourismResearchError("联网行程未能完成校验，请稍后重试或提供明确攻略") from None
         logger.error(f"生成旅行计划失败: {str(exc)}")

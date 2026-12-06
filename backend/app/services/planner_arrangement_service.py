@@ -100,9 +100,19 @@ def _api_supports_thinking_switch(llm) -> bool:
             and (model.startswith("deepseek-v4.1-flash") or model.startswith("qwen3.8")))
 
 
+def _api_supports_structured(llm) -> bool:
+    """上游是否实测过支持 `response_format=json_schema`。
+
+    这是独立能力，与 `enable_thinking` 无关，只是目前实测过的端点恰好同一批
+    （MaaS / DashScope 上的 deepseek-v4.1-flash、qwen3.8）。接新供应商时只改这里，
+    不要因为支持思考开关就假定它支持严格 schema。
+    """
+    return _api_supports_thinking_switch(llm)
+
+
 def _use_structured_schema(llm) -> bool:
     """只在确认支持该端点的供应商上启用结构化调用；其余仍走旧路径。"""
-    return structured_enabled() and _api_supports_thinking_switch(llm)
+    return structured_enabled() and _api_supports_structured(llm)
 
 
 # strict 下所有字段必现；明确给出 null 出口，避免模型靠编造来"填满"结构。
@@ -151,6 +161,25 @@ def _arrangement_schema():
     return schema
 
 
+def _repair_schema():
+    """局部修复的结构契约，独立开关（`LLM_STRUCTURED_REPAIR=false` 退回只要合法 JSON）。
+
+    修复轮输出的是 `ordered_place_ids` / `additional_places` / `duration_updates`，
+    与骨架的 `places` 是两套协议。共用一份 schema 会被 strict 的
+    `additionalProperties: false` 直接锁死成骨架格式，修复必然判废。
+    """
+    raw = (os.getenv("LLM_STRUCTURED_REPAIR") or "true").strip().lower()
+    if raw in {"0", "false", "no", "off"}:
+        return None
+    from .planning_repair_service import RepairArrangement  # 延迟导入避免成环
+    return RepairArrangement.model_json_schema()
+
+
+def _schema_for_task(task: str):
+    """按任务选结构契约；只有骨架与它的修复共用 Arrangement。"""
+    return _repair_schema() if task == "local_repair" else _arrangement_schema()
+
+
 def skeleton_invoke_options(llm) -> dict:
     """不走结构化编排的骨架调用（无攻略候选时）也要显式关思考。"""
     if not _api_supports_thinking_switch(llm):
@@ -196,7 +225,7 @@ def invoke_planner(llm, instruction, payload, *, example=None, task="arrangement
     # 供应商不支持该参数时，structured_output 内部会降级到 json_object / 纯文本。
     result = None
     structured_on = _use_structured_schema(llm)
-    schema = _arrangement_schema() if structured_on else None
+    schema = _schema_for_task(task) if structured_on else None
     if structured_on:
         if schema is not None:
             # strict 要求字段全出现；给模型一个"没内容就写 null"的出口，
@@ -213,8 +242,10 @@ def invoke_planner(llm, instruction, payload, *, example=None, task="arrangement
         if callable(once):
             result = llm.invoke_result_once(messages, **options)
         else:
-            result = llm.invoke_result(messages, max_tokens=options["max_tokens"]) if callable(structured) else None
-        raw = result.content if result is not None else llm.invoke(messages, max_tokens=options["max_tokens"])
+            # 只带 max_tokens 会把 timeout 和 enable_thinking 一起丢掉——这个端点省略
+            # 思考参数等于开思考，兜底路径不该把 38.9s 的坑放回来。
+            result = llm.invoke_result(messages, **options) if callable(structured) else None
+        raw = result.content if result is not None else llm.invoke(messages, **options)
     usage = getattr(getattr(result, "raw", None), "usage", None) if result is not None else None
     record_planning_diagnostic("planner_output", task=task, elapsed_seconds=round(perf_counter()-started, 3), raw=raw[:50000], finish_reason=result.finish_reason if result else None,
         reasoning_chars=len(getattr(result, "reasoning_content", None) or "") if result else 0,
@@ -271,6 +302,7 @@ def _drop_nested_places(arrangement, candidates) -> list[str]:
             else:
                 drop_pois.add(child.poi_id)
     dropped = []
+    emptied = []
     for day in arrangement.days:
         kept = []
         for place in day.places:
@@ -279,7 +311,14 @@ def _drop_nested_places(arrangement, candidates) -> list[str]:
                 dropped.append(place.candidate_id)
                 continue
             kept.append(place)
+        if day.places and not kept:
+            emptied.append(day.date)
         day.places = kept
+    if emptied:
+        # 删空某天是"整单失败"级别的事，必须区别于普通合并单独留痕：
+        # 只有看到它，才知道下游的空天补位是真被触发还是别的原因空着。
+        from .planning_repair_service import record_planning_diagnostic
+        record_planning_diagnostic("nested_place_emptied_day", dates=emptied, dropped=dropped)
     return dropped
 
 

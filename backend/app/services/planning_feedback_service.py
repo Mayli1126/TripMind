@@ -110,6 +110,11 @@ def build_planning_feedback(plan, request, *, editable_dates=None, locked_place_
         partial_day = ((day.day_index == 0 and request.arrival_time)
                        or (day.day_index == request.travel_days - 1 and request.return_departure_time))
         # 数量与内容一起看：普通完整日只有一个经典地点，即使写了理由也须比较附近组合。
+        # 完整日一个地点都没有：单独成类，且不受节奏与"留白"意图豁免。
+        # 原 underfilled_day 要求当天已有排入景点，空天恰好从它眼皮底下漏掉。
+        if not day.attractions and not partial_day:
+            soft_warnings.append(PlanningConflict(type="empty_day", date=day.date,
+                message=f"第 {day.day_index + 1} 天没有安排任何地点。"))
         sparse = (visit_minutes < 240 or (len(day.attractions) == 1
                   and day.attractions[0].visit_mode == "classic" and visit_minutes <= 300))
         if request.pace != "relaxed" and not wants_free_time and not partial_day and scheduled_visits and sparse:
@@ -141,6 +146,10 @@ def build_planning_feedback(plan, request, *, editable_dates=None, locked_place_
                     place_id=middle.stable_id,
                     message=f"「{left.name}→{middle.name}→{right.name}」可能折返；依据坐标估计，需结合道路、预约和开放时段复核。"))
                 break
+    # 空天必须进可改范围：否则修复轮一动它就判越界，补位永远做不成。
+    empty_dates = {w.date for w in soft_warnings if w.type == "empty_day"}
+    if empty_dates - set(editable):
+        editable = sorted(set(editable) | empty_dates)
     return PlanningRepairFeedback(conflicts=conflicts, editable_dates=editable,
         soft_warnings=soft_warnings,
         day_metrics=day_metrics,
