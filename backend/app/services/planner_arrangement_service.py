@@ -101,8 +101,27 @@ def _api_supports_thinking_switch(llm) -> bool:
 
 
 def _use_structured_schema(llm) -> bool:
-    """只在确认支持该端点的供应商上启用 schema 解码；其余仍走旧路径。"""
+    """只在确认支持该端点的供应商上启用结构化调用；其余仍走旧路径。"""
     return structured_enabled() and _api_supports_thinking_switch(llm)
+
+
+def _arrangement_schema():
+    """骨架编排默认**不套** strict schema，实测是负收益。
+
+    2026-12-06 真实端点 10 次对照（2 天 6 候选，关思考、输出上限 8192）：
+
+    | 模式 | 结构合规 | 输出 token 中位 | 耗时中位 |
+    |---|---|---|---|
+    | json_schema strict | 4/5 | 575 | 5.0s |
+    | json_object | 5/5 | 185 | 1.5s |
+
+    strict 要求所有字段必填（可选字段只能补 null），模型不填 null 而是给
+    arrangement_reason / duration_reason 这类字段各编一段话，输出膨胀三倍；
+    而且它只保证形状，不保证内容——那 1 次失败是漏了一天，不是键名错。
+    需要时用 LLM_STRUCTURED_ARRANGEMENT=true 打开对照。
+    """
+    raw = (os.getenv("LLM_STRUCTURED_ARRANGEMENT") or "").strip().lower()
+    return Arrangement.model_json_schema() if raw in {"1", "true", "yes", "on"} else None
 
 
 def skeleton_invoke_options(llm) -> dict:
@@ -150,7 +169,7 @@ def invoke_planner(llm, instruction, payload, *, example=None, task="arrangement
     # 供应商不支持该参数时，structured_output 内部会降级到 json_object / 纯文本。
     result = None
     if _use_structured_schema(llm):
-        call = invoke_structured(llm, messages, schema=Arrangement.model_json_schema(),
+        call = invoke_structured(llm, messages, schema=_arrangement_schema(),
                                  name=f"plan_{task}", mode="once", **options)
         raw = call.content
         result = call.result if not isinstance(call.result, str) else None
