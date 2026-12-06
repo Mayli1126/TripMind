@@ -105,23 +105,30 @@ def _use_structured_schema(llm) -> bool:
     return structured_enabled() and _api_supports_thinking_switch(llm)
 
 
-def _arrangement_schema():
-    """骨架编排默认**不套** strict schema，实测是负收益。
+# strict 下所有字段必现；明确给出 null 出口，避免模型靠编造来"填满"结构。
+STRUCTURED_NULL_HINT = (
+    "本次输出受 JSON Schema 严格约束：字段名与类型不可更改，也不要增加字段。"
+    "某个字段本轮确实没有内容时填 null，不要为了满足结构而编写说明、理由或编造细节。"
+)
 
-    2026-12-06 真实端点 10 次对照（2 天 6 候选，关思考、输出上限 8192）：
+
+def _arrangement_schema():
+    """骨架编排默认套 strict schema（防键名偏移），可用环境变量关掉。
+
+    2026-12-06 真实端点对照（2 天 6 候选，关思考，输出上限 8192）：
 
     | 模式 | 结构合规 | 输出 token 中位 | 耗时中位 |
     |---|---|---|---|
     | json_schema strict | 4/5 | 575 | 5.0s |
     | json_object | 5/5 | 185 | 1.5s |
 
-    strict 要求所有字段必填（可选字段只能补 null），模型不填 null 而是给
-    arrangement_reason / duration_reason 这类字段各编一段话，输出膨胀三倍；
-    而且它只保证形状，不保证内容——那 1 次失败是漏了一天，不是键名错。
-    需要时用 LLM_STRUCTURED_ARRANGEMENT=true 打开对照。
+    strict 更贵是因为它要求所有字段出现，模型会给 arrangement_reason 这类
+    可选字段编内容。既然要的是"键名不可能漂"，就接受这个成本，同时在提示词里
+    给出 null 出口（见 STRUCTURED_NULL_HINT），避免它靠编造来满足必填。
+    strict 只保证形状，日期、候选归属、重复等仍由 validate_arrangement 把关。
     """
-    raw = (os.getenv("LLM_STRUCTURED_ARRANGEMENT") or "").strip().lower()
-    return Arrangement.model_json_schema() if raw in {"1", "true", "yes", "on"} else None
+    raw = (os.getenv("LLM_STRUCTURED_ARRANGEMENT") or "true").strip().lower()
+    return None if raw in {"0", "false", "no", "off"} else Arrangement.model_json_schema()
 
 
 def skeleton_invoke_options(llm) -> dict:
@@ -165,11 +172,17 @@ def invoke_planner(llm, instruction, payload, *, example=None, task="arrangement
     messages = build_planner_messages(instruction, payload, example)
     from .planning_repair_service import record_planning_diagnostic
     record_planning_diagnostic("planner_input", task=task, payload=payload)
-    # 首选用 schema 约束解码：结构错误在解码阶段就被排除，不再依赖事后正则修复。
+    # 首选用 schema 约束解码：键名与类型由解码器锁死，不再靠事后正则修补。
     # 供应商不支持该参数时，structured_output 内部会降级到 json_object / 纯文本。
     result = None
-    if _use_structured_schema(llm):
-        call = invoke_structured(llm, messages, schema=_arrangement_schema(),
+    structured_on = _use_structured_schema(llm)
+    schema = _arrangement_schema() if structured_on else None
+    if structured_on:
+        if schema is not None:
+            # strict 要求字段全出现；给模型一个"没内容就写 null"的出口，
+            # 否则它会给每个可选字段编一段话，把输出撑大三倍。
+            messages[0]["content"] += "\n\n" + STRUCTURED_NULL_HINT
+        call = invoke_structured(llm, messages, schema=schema,
                                  name=f"plan_{task}", mode="once", **options)
         raw = call.content
         result = call.result if not isinstance(call.result, str) else None
