@@ -8,7 +8,10 @@ PLAN_CACHE_ENABLED=false 关闭（默认开）。
 import hashlib
 import json
 import os
+import random
+import threading
 import time
+from collections import Counter
 
 from ..infrastructure.applog import get_logger
 from ..infrastructure.database import application_database
@@ -17,6 +20,36 @@ logger = get_logger(__name__)
 
 _CANDIDATES_TTL = 24 * 3600
 _WEATHER_TTL = 30 * 60
+
+# 空结果只记短 TTL：查不到的地点不该被永久判死，也不该每次重打上游。
+_NEGATIVE_TTL = 60
+# TTL 抖动比例：同批写入的 key 不落在同一秒过期，避免整批一起失效。
+_TTL_JITTER = 0.1
+
+_inflight_lock = threading.Lock()
+_inflight: dict[tuple[str, str], threading.Event] = {}
+_stats_lock = threading.Lock()
+_stats: Counter = Counter()
+
+
+def cache_stats() -> dict:
+    """按 kind 汇总命中/未命中/空结果/合并等待次数，供线上与压测观察。"""
+    with _stats_lock:
+        snapshot = dict(_stats)
+    summary: dict[str, dict[str, int]] = {}
+    for (kind, outcome), value in snapshot.items():
+        summary.setdefault(kind, {})[outcome] = value
+    return summary
+
+
+def reset_cache_stats() -> None:
+    with _stats_lock:
+        _stats.clear()
+
+
+def _count(kind: str, outcome: str) -> None:
+    with _stats_lock:
+        _stats[(kind, outcome)] += 1
 
 
 def cache_enabled() -> bool:
@@ -68,10 +101,13 @@ def cache_get(kind: str, key: str):
         return None
 
 
-def cache_put(kind: str, key: str, payload_obj) -> None:
+def cache_put(kind: str, key: str, payload_obj, *, ttl: float | None = None) -> None:
     if not cache_enabled():
         return
-    ttl = _CANDIDATES_TTL if kind == "candidates" else _WEATHER_TTL
+    if ttl is None:
+        ttl = _CANDIDATES_TTL if kind == "candidates" else _WEATHER_TTL
+    # 抖动：同一批写入的 key 不在同一秒过期，避免整批同时失效后再一起回源。
+    ttl *= random.uniform(1 - _TTL_JITTER, 1 + _TTL_JITTER)
     payload = json.dumps(payload_obj, ensure_ascii=False)
     with application_database.connection() as db:
         db.execute("CREATE TABLE IF NOT EXISTS plan_query_cache "
@@ -79,3 +115,86 @@ def cache_put(kind: str, key: str, payload_obj) -> None:
         db.execute("DELETE FROM plan_query_cache WHERE expires<=?", (time.time(),))
         db.execute("INSERT OR REPLACE INTO plan_query_cache VALUES(?,?,?,?)",
                    (kind, key, time.time() + ttl, payload))
+
+
+def _negative_kind(kind: str) -> str:
+    return f"{kind}:negative"
+
+
+def cache_get_or_load(kind: str, key: str, loader, *,
+                      negative_ttl: float = _NEGATIVE_TTL,
+                      wait_seconds: float = 30.0):
+    """读缓存，未命中时按 key 合并重建；loader 返回 None 记短期 negative。
+
+    三件事一起解决：
+    - **击穿**：同一 key 并发重建时只放一个线程跑 loader，其余等它写完缓存，
+      醒来直接命中；100 并发因此只打一次上游。
+    - **穿透**：loader 明确没有结果时记 60 秒 negative，不反复查不存在的地点。
+    - **雪崩**：写入时的 TTL 抖动（见 cache_put）打散过期时间。
+
+    缓存关闭时退化为直连——没有缓存可写，合并也没有意义。
+    """
+    if not cache_enabled():
+        return loader()
+
+    cached = cache_get(kind, key)
+    if cached is not None:
+        _count(kind, "hit")
+        return cached
+    if cache_get(_negative_kind(kind), key) is not None:
+        _count(kind, "negative")
+        return None
+
+    token = (kind, key)
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        with _inflight_lock:
+            event = _inflight.get(token)
+            leader = event is None
+            if leader:
+                event = threading.Event()
+                _inflight[token] = event
+        if leader:
+            # 抢到领导权后再确认一次：上一个重建者可能刚写完缓存并退出，
+            # 不复查就会重复跑一次 loader（100 并发实测会变成 2 次）。
+            cached = cache_get(kind, key)
+            if cached is None and cache_get(_negative_kind(kind), key) is None:
+                break
+            with _inflight_lock:
+                _inflight.pop(token, None)
+            event.set()
+            if cached is not None:
+                _count(kind, "hit")
+                return cached
+            _count(kind, "negative")
+            return None
+        _count(kind, "waited")
+        if not event.wait(timeout=max(0.0, deadline - time.monotonic())):
+            # 领头线程卡住（库被锁、上游极慢）时自己接手，不无限干等。
+            if time.monotonic() >= deadline:
+                return loader()
+            continue
+        cached = cache_get(kind, key)
+        if cached is not None:
+            _count(kind, "hit_after_wait")
+            return cached
+        if cache_get(_negative_kind(kind), key) is not None:
+            _count(kind, "negative")
+            return None
+        # 领头线程失败且没留下任何结果：自己再抢一次领导权。
+        if time.monotonic() >= deadline:
+            return loader()
+
+    try:
+        _count(kind, "miss")
+        payload = loader()
+        if payload is None:
+            _count(kind, "loader_empty")
+            cache_put(_negative_kind(kind), key, {"empty": True}, ttl=negative_ttl)
+            return None
+        cache_put(kind, key, payload)
+        return payload
+    finally:
+        with _inflight_lock:
+            _inflight.pop(token, None)
+        event.set()

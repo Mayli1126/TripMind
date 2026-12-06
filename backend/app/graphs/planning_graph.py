@@ -208,18 +208,19 @@ def poi_research_node(state: PlanningState, config: RunnableConfig) -> dict:
     from ..services.baidu_search_service import BaiduSearchService
     if not request.candidate_places and BaiduSearchService().configured:
         planner.report_progress(callback, 16, "tourism_search", "正在联网搜索并生成逐日草案", "attractions", "running")
-        # 候选池缓存（请求画像维度）：命中只省"找资料"，高德物化核对照常执行
-        from ..services.plan_cache_service import cache_get, cache_put, candidates_key
+        # 候选池缓存（请求画像维度）：命中只省"找资料"，高德物化核对照常执行。
+        # 走 cache_get_or_load：同 key 并发只跑一次联网研究，空结果记短期 negative。
+        from ..services.plan_cache_service import cache_get_or_load, candidates_key
         ckey = candidates_key(request)
-        cached = cache_get("candidates", ckey)
-        if cached is not None:
-            planner.report_progress(callback, 30, "tourism_validation",
-                                    f"候选池缓存命中，复用 {len(cached['candidates'])} 个已核对地点",
-                                    "attractions", "completed")
-            return {"context": {"attractions": "地点已由联网资料和高德核对，按草案继续落地。",
-                                "tourism_candidates": cached["candidates"]}}
+        holder: dict = {}
+
+        def _load_candidates():
+            rows, skeleton = research_tourism(request)
+            holder["skeleton"] = skeleton
+            return {"candidates": [c.model_dump(mode="json") for c in rows]}
+
         try:
-            candidates, skeleton_raw = research_tourism(request)
+            cached = cache_get_or_load("candidates", ckey, _load_candidates)
         except TourismResearchError as exc:
             planner.report_progress(callback, 30, "tourism_validation", str(exc), "attractions", "degraded")
             # 把可展示原因带到汇合点，统一停止；绝不走旧景点检索绕过核验。
@@ -227,11 +228,18 @@ def poi_research_node(state: PlanningState, config: RunnableConfig) -> dict:
         except Exception:
             # 存储或适配器异常同样不能绕过选点核验；对外只显示固定原因。
             return {"context": {"tourism_error": "联网选点服务暂不可用，请稍后重试"}}
-        cache_put("candidates", ckey,
-                  {"candidates": [c.model_dump(mode="json") for c in candidates]})
-        planner.report_progress(callback, 30, "tourism_validation", f"已核对 {len(candidates)} 个同城旅游地点", "attractions", "completed")
+        if cached is None:
+            return {"context": {"tourism_error": "联网选点服务暂未返回可用地点"}}
+        skeleton_raw = holder.get("skeleton")
+        if skeleton_raw is None:
+            planner.report_progress(callback, 30, "tourism_validation",
+                                    f"候选池缓存命中，复用 {len(cached['candidates'])} 个已核对地点",
+                                    "attractions", "completed")
+            return {"context": {"attractions": "地点已由联网资料和高德核对，按草案继续落地。",
+                                "tourism_candidates": cached["candidates"]}}
+        planner.report_progress(callback, 30, "tourism_validation", f"已核对 {len(cached['candidates'])} 个同城旅游地点", "attractions", "completed")
         return {"context": {"attractions": "地点已由联网资料和高德核对，按草案继续落地。",
-                            "tourism_candidates": [c.model_dump(mode="json") for c in candidates],
+                            "tourism_candidates": cached["candidates"],
                             "tourism_skeleton": skeleton_raw}}
     try:
         value, warning = planner.run_agent_safely(
@@ -258,24 +266,35 @@ def weather_research_node(state: PlanningState, config: RunnableConfig) -> dict:
     planner.report_progress(
         callback, 12, "parallel_research", "天气 Agent 已开始工作", "weather", "running"
     )
-    from ..services.plan_cache_service import cache_get, cache_put
+    from ..services.plan_cache_service import cache_get_or_load
     wkey = (request.city or "").strip()
-    cached = cache_get("weather", wkey)
-    if cached is not None:
+    # holder 为空说明本次没跑 loader（命中缓存或等到了并发重建的结果）。
+    holder: dict = {}
+
+    def _load_weather():
+        try:
+            value, warning = planner.run_agent_safely(
+                planner.weather_agent,
+                f"请查询{request.city}的天气信息",
+                "天气查询",
+            )
+        except Exception as exc:
+            value = _RESEARCH_DEFAULTS["weather"]
+            warning = f"天气 Agent未完成：{planner.friendly_error(exc)}。"
+        holder["value"], holder["warning"] = value, warning
+        # 降级文案不缓存；返回 None 会落 60 秒 negative，避免反复打天气工具。
+        if warning or not value or value == _RESEARCH_DEFAULTS["weather"]:
+            return None
+        return {"weather": value}
+
+    cached = cache_get_or_load("weather", wkey, _load_weather)
+    if cached is not None and not holder:
         planner.report_progress(callback, 45, "parallel_research", "天气摘要缓存命中", "weather", "completed")
         return {"context": {"weather": cached["weather"]}}
-    try:
-        value, warning = planner.run_agent_safely(
-            planner.weather_agent,
-            f"请查询{request.city}的天气信息",
-            "天气查询",
-        )
-    except Exception as exc:
-        value = _RESEARCH_DEFAULTS["weather"]
-        warning = f"天气 Agent未完成：{planner.friendly_error(exc)}。"
-    if not warning and value and value != _RESEARCH_DEFAULTS["weather"]:
-        # 降级文案不缓存，避免把"暂不可用"钉住 30 分钟
-        cache_put("weather", wkey, {"weather": value})
+    if holder:
+        value, warning = holder.get("value"), holder.get("warning")
+    else:
+        value, warning = (cached or {}).get("weather"), None
     planner.report_progress(
         callback, 45, "parallel_research",
         f"天气 Agent{'已降级' if warning else '已完成'}",
