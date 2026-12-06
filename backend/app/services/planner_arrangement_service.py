@@ -115,7 +115,7 @@ STRUCTURED_NULL_HINT = (
 # strict 要求每个字段都出现，模型会为用不上的字段编内容。这几个字段只在少数场景
 # 才有值，直接从"传给模型的 schema"里剔除：pydantic 模型不动，默认值照旧，
 # 历史数据与其它写入路径不受影响，只是本次调用不再要求模型表达它们。
-_STRICT_OMIT_FIELDS = ("entry_name", "exit_name", "single_place_reason", "internal_visit_suggestions")
+_STRICT_OMIT_FIELDS = ("entry_name", "exit_name", "single_place_reason")
 
 
 def _arrangement_schema():
