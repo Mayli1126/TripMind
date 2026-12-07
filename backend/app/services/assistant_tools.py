@@ -54,11 +54,17 @@ def assistant_tools_enabled() -> bool:
 # ---------------------------------------------------------------------------
 
 class LocalToolAdapter:
-    """本地函数工具适配器：expanded_tools/call_expanded 与 MCPToolAdapter 对齐。"""
+    """本地函数工具适配器：ToolProvider 契约的 REST/模型实现。
+
+    kind 标注传输类型（rest=高德 REST 接口，model=联网模型薄包装），
+    只用于诊断展示，不改变执行路径。
+    """
 
     def __init__(self, name: str, description: str,
-                 tools: list[dict[str, Any]], executor: Callable[[str, dict], str]) -> None:
+                 tools: list[dict[str, Any]], executor: Callable[[str, dict], str],
+                 kind: str = "rest") -> None:
         self.name = name
+        self.kind = kind
         self.description = description
         self.expandable = True
         self._tools = tools
@@ -286,5 +292,6 @@ def assistant_tool_adapters() -> list[LocalToolAdapter]:
             tools=[{"name": "web_research", "description": "联网检索开放时间、预约政策、票价等时效信息，返回带来源的事实与建议",
                     "schema": _WEB_RESEARCH_SCHEMA, "read_only": True}],
             executor=_execute_web_research,
+            kind="model",
         ))
     return adapters

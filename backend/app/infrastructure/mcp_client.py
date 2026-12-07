@@ -275,7 +275,13 @@ def shutdown_amap_manager() -> None:
 
 
 class MCPToolAdapter:
-    """复刻 HelloAgents MCPTool 的对外接口（供 amap_service 与 SimpleAgent 使用）。"""
+    """复刻 HelloAgents MCPTool 的对外接口（供 amap_service 与 SimpleAgent 使用）。
+
+    同时是 ToolProvider 契约的 MCP 实现：kind="mcp"，与 REST/本地函数提供方
+    在 SimpleAgent 里走同一条注册与健康度路径。
+    """
+
+    kind = "mcp"
 
     def __init__(self, manager: MCPClientManager, name: str = "amap") -> None:
         self.manager = manager

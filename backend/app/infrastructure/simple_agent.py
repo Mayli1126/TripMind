@@ -18,6 +18,8 @@ from jsonschema.exceptions import ValidationError
 from .llm_client import LLMClient
 from .mcp_client import MCPToolAdapter
 from .task_trace import emit, span
+from .tool_provider import (QUARANTINE_STREAK, ToolProvider, provider_kind,
+                            provider_name, tool_health)
 
 
 class ToolCallingError(RuntimeError):
@@ -57,11 +59,16 @@ class SimpleAgent:
         self.system_prompt = system_prompt or "你是一个有用的AI助手。"
         self.allowed_tools = frozenset(allowed_tools) if allowed_tools is not None else None
         self.require_tool = require_tool
-        self.tools: list[MCPToolAdapter] = []
+        self.tools: list[ToolProvider] = []
         self._history: list[dict[str, Any]] = []
 
-    def add_tool(self, tool: MCPToolAdapter, auto_expand: bool = True) -> None:
+    def add_tool(self, tool: ToolProvider, auto_expand: bool = True) -> None:
         # 保留原调用方的 auto_expand 参数；当前执行器始终使用展开后的具体工具。
+        # 统一契约在入口处校验：MCP、REST 与本地函数提供方都必须是同一种形状，
+        # 缺方法的对象在这里就报错，而不是等到模型已经拿到工具定义才炸。
+        if not (callable(getattr(tool, "expanded_tools", None))
+                and callable(getattr(tool, "call_expanded", None))):
+            raise ToolCallingError("工具提供方必须实现 expanded_tools 与 call_expanded")
         if tool not in self.tools:
             self.tools.append(tool)
 
@@ -102,7 +109,8 @@ class SimpleAgent:
                 validator_type.check_schema(schema)
                 definition = {"type": "function", "function": {"name": name,
                               "description": tool.get("description", ""), "parameters": schema}}
-                registry[name] = (adapter, definition, validator_type(schema))
+                registry[name] = (adapter, definition, validator_type(schema),
+                                  (provider_name(adapter), provider_kind(adapter)))
         return registry
 
     def list_tools(self) -> list[str]:
@@ -136,7 +144,13 @@ class SimpleAgent:
             return self._error("unknown_tool", "工具未注册或未授权，请使用已提供的工具",
                                kind="retryable",
                                suggestion="改用本轮工具清单中的其他工具，或基于已有信息作答"), False
+        provider, kind = registry[name][3]
+
+        def record(ok: bool, error_type: str | None = None) -> None:
+            tool_health.record(name, provider=provider, kind=kind, ok=ok, error_type=error_type)
+
         if not isinstance(raw, str) or len(raw) > self.MAX_ARGUMENT_CHARS:
+            record(False, "invalid_arguments")
             return self._error("invalid_arguments", "工具参数必须是长度受限的 JSON 字符串",
                                kind="retryable", suggestion="精简参数后重试"), False
         try:
@@ -157,12 +171,14 @@ class SimpleAgent:
             path = list(exc.absolute_path) if isinstance(exc, ValidationError) else []
             rule = exc.validator if isinstance(exc, ValidationError) else "json"
             emit("agent_tool", "execute", "rejected", error_type="invalid_arguments")
+            record(False, "invalid_arguments")
             return self._error("invalid_arguments", "参数校验失败，请按工具定义修正",
                                kind="retryable", suggestion="按 error.path 与 rule 修正参数后重试",
                                path=path, rule=rule), False
         key = (name, json.dumps(params, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
         if key in memo:
             # 仅在当前运行内复用只读查询，包括结果未知的失败，避免循环重复请求。
+            # 命中本轮备忘不代表上游被调用过，因此不计入工具健康度。
             emit("agent_tool", "execute", "completed", hit="run_memo")
             return memo[key]
         try:
@@ -174,15 +190,18 @@ class SimpleAgent:
             text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
             value = (json.dumps({"ok": True, "data": text[:self.MAX_RESULT_CHARS],
                                  "truncated": len(text) > self.MAX_RESULT_CHARS}, ensure_ascii=False), True)
+            record(True)
         except ToolCallingError:
             # 空结果单独成契约：多数情况下换个关键词/全称就能查到，模型可自修。
             emit("agent_tool", "result", "failed", error_type="empty_result")
+            record(False, "empty_result")
             value = (self._error("empty_result", "工具未返回任何匹配结果",
                                  kind="retryable",
                                  suggestion=self._tool_hint(name) or "换个更精确的关键词或地点全称重试"), False)
         except Exception as exc:
             # 不自动重放结果未知的调用，不暴露可能含密钥的异常正文。
             emit("agent_tool", "result", "failed", error_type=type(exc).__name__)
+            record(False, type(exc).__name__)
             timed_out = isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower()
             value = (self._error("upstream_timeout" if timed_out else "tool_failed",
                                  "上游服务超时" if timed_out else "工具未能返回可靠结果；不能据此声称查询成功或编造事实",
@@ -267,9 +286,12 @@ class SimpleAgent:
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": content})
                 tool_name = call["function"]["name"]
                 fail_streak[tool_name] = 0 if ok else fail_streak.get(tool_name, 0) + 1
-                if fail_streak[tool_name] >= 3 and tool_name in registry:
+                if fail_streak[tool_name] >= QUARANTINE_STREAK and tool_name in registry:
+                    provider, kind = registry[tool_name][3]
                     registry.pop(tool_name)
-                    emit("agent_tool", "health", "quarantined", tool=tool_name)
+                    tool_health.quarantine(tool_name, provider=provider, kind=kind)
+                    # reason 在诊断事件白名单内；tool 字段会被过滤掉，别只写 tool。
+                    emit("agent_tool", "health", "quarantined", reason=tool_name)
                     messages.append({"role": "system", "content":
                                      f"工具 {tool_name} 连续失败已临时停用；请改用其余工具，"
                                      "或基于已获取的信息作答，不要再调用该工具。"})

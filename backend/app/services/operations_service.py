@@ -66,6 +66,7 @@ def deployment_warnings(runtime):
 def operational_snapshot():
     from .runtime_service import runtime_status
     from ..infrastructure.task_trace import process_metrics
+    from ..infrastructure.tool_provider import tool_health
     from .http_metrics import http_metrics
     runtime = runtime_status()
     queues = queue_snapshot()
@@ -78,7 +79,7 @@ def operational_snapshot():
             "请用 POST /api/admin/dead-letters/{entry_id}/replay 重放或排查根因。"
         )
     return dict(runtime=runtime, queues=queues, process_metrics=process_metrics(),
-        search_quota=search_quota,
+        tool_health=tool_health.snapshot(),
         warnings=warnings,
         http=http_metrics.snapshot(),
         validation='A-F local acceptance passed; paid providers and production capacity not verified')
