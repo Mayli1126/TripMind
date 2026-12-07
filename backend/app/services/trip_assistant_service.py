@@ -24,13 +24,15 @@ def _fields(value, path="", result=None):
 def _answer_with_tools(prompt: str, messages: list[dict]) -> str:
     """结果页问答挂载只读工具（weather_query/web_research）；未配置时注册表为空，
     SimpleAgent 自动退化为纯对话，行为与不走工具路径一致。"""
+    from ..harness import BudgetController, BudgetPolicy, ToolDispatcher
     from ..infrastructure.simple_agent import SimpleAgent
     from .assistant_tools import assistant_tool_adapters
     agent = SimpleAgent(name="trip_assistant", llm=_client(), system_prompt=prompt)
     for adapter in assistant_tool_adapters():
         agent.add_tool(adapter)
     agent._history.extend(dict(item) for item in messages[:-1])
-    return agent.run(str(messages[-1].get("content") or ""), max_tool_iterations=2)
+    dispatcher = ToolDispatcher(agent, BudgetController(BudgetPolicy(max_iterations=2)))
+    return dispatcher.run(str(messages[-1].get("content") or ""))
 
 
 def answer_trip(trip: SavedTripDetail, payload: AssistantRequest, summary_context: str = '', memory_context: str = '') -> AssistantResponse:

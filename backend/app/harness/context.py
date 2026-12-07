@@ -322,11 +322,14 @@ def _build_revision_parse_prompt_proxy(plan, instruction, base_version, conversa
 
 
 
-# 阶段一遗留：task -> 模板键 的溯源登记表（PromptContext 供 trace 用）
+# task -> 模板键 的溯源登记表（PromptContext 供 trace 用）
 _KNOWN_TASKS = {
     "arrangement": "planner_arrangement",
+    "arrangement_repair": "planner_arrangement",
     "revision_parse": "revision_parse",
+    "day_skeleton": "day_skeleton",
     "day_regenerate": "day_regenerate",
+    "memory_distill": "memory_distill",
 }
 
 
@@ -344,6 +347,19 @@ def describe(task: str, *, payload_keys: tuple[str, ...] = (),
         preferences_count=int(preferences_count),
         extras=dict(extras or {}),
     )
+
+
+def trace_context(task: str, **kwargs) -> "PromptContext":
+    """登记溯源并 emit 一条组装事件（只带模板版本，不带提示词正文）。"""
+    context = describe(task, **kwargs)
+    try:
+        from ..infrastructure.task_trace import emit
+        from ..services.prompt_templates import PROMPT_VERSIONS
+        emit("harness_context", task, "built",
+             prompt_version=PROMPT_VERSIONS.get(context.template or "", ""))
+    except Exception:
+        pass  # 溯源失败不阻塞组装
+    return context
 
 
 
@@ -389,12 +405,58 @@ def build_memory_distill_messages(material: dict, explicit_prefs: list[str],
 
 
 class ContextBuilder:
-    """五件套之一的统一入口：方法即组装点，输入输出与旧函数完全一致。"""
+    """五件套之一的统一入口：所有提示词组装必须经由此处。
 
-    build_day_regenerate = staticmethod(build_day_regenerate_prompt)
-    build_skeleton = staticmethod(build_skeleton_prompt)
-    build_revision_parse = staticmethod(_build_revision_parse_prompt_proxy)
-    build_repair_instruction = staticmethod(build_repair_instruction)
-    build_planner_messages = staticmethod(build_planner_messages)
-    build_memory_distill_messages = staticmethod(build_memory_distill_messages)
+    方法即组装点，输入输出与旧函数逐字节一致（金样 tests/test_harness_context.py 锁定）；
+    每次组装同时登记 PromptContext 溯源并 emit 一条不含提示词正文的 task_trace 事件。
+    """
+
     describe = staticmethod(describe)
+
+    def build_skeleton(self, request: TripRequest, capacities: list[DayCapacity],
+                       attractions_context: str, hotels_context: str) -> str:
+        trace_context("day_skeleton",
+                      payload_keys=("capacity_table", "places_digest", "hotels_digest"),
+                      summary=request.conversation_context or "",
+                      preferences_count=len(request.preferences or []))
+        return build_skeleton_prompt(request, capacities, attractions_context, hotels_context)
+
+    def build_day_regenerate(self, request: TripRequest, plan: TripPlan, day_index: int,
+                             capacity: DayCapacity, instruction: str,
+                             conversation_context: str = "",
+                             keep_stable_ids: list[str] | None = None,
+                             pace_hint: str = "") -> str:
+        trace_context("day_regenerate",
+                      payload_keys=("current_day", "places_digest", "instruction"),
+                      summary=conversation_context,
+                      extras={"keep": len(keep_stable_ids or [])})
+        return build_day_regenerate_prompt(request, plan, day_index, capacity, instruction,
+                                           conversation_context=conversation_context,
+                                           keep_stable_ids=keep_stable_ids, pace_hint=pace_hint)
+
+    def build_revision_parse(self, plan: TripPlan, instruction: str, base_version: int,
+                             conversation_context: str = "") -> str:
+        trace_context("revision_parse",
+                      payload_keys=("instruction", "plan_skeleton", "base_version"),
+                      summary=conversation_context)
+        return _build_revision_parse_prompt_proxy(plan, instruction, base_version, conversation_context)
+
+    def build_repair_instruction(self) -> str:
+        trace_context("arrangement_repair")
+        return build_repair_instruction()
+
+    def build_planner_messages(self, instruction: str, payload: dict,
+                               example: dict | None = None) -> list[dict]:
+        trace_context("arrangement", payload_keys=tuple(sorted(payload or {})),
+                      extras={"example": bool(example)})
+        return build_planner_messages(instruction, payload, example)
+
+    def build_places_digest(self, request: TripRequest, attractions_context: str) -> str:
+        return build_places_digest(request, attractions_context)
+
+    def build_memory_distill_messages(self, material: dict, explicit_prefs: list[str],
+                                      layer_hint: str) -> list[dict]:
+        trace_context("memory_distill", payload_keys=tuple(sorted(material or {})),
+                      preferences_count=len(explicit_prefs or []),
+                      extras={"layer": layer_hint})
+        return build_memory_distill_messages(material, explicit_prefs, layer_hint)

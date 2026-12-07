@@ -20,6 +20,8 @@ from .mcp_client import MCPToolAdapter
 from .task_trace import emit, span
 from .tool_provider import (QUARANTINE_STREAK, ToolProvider, provider_kind,
                             provider_name, tool_health)
+from ..harness.budget import BudgetController, BudgetExceeded, BudgetPolicy
+from ..harness.protocol import ToolCallRecord
 
 
 class ToolCallingError(RuntimeError):
@@ -210,9 +212,14 @@ class SimpleAgent:
         memo[key] = value
         return value
 
-    def run(self, input_text: str, max_tool_iterations: int = 3, **kwargs: Any) -> str:
+    def run(self, input_text: str, max_tool_iterations: int = 3, *,
+            budget: BudgetController | None = None, **kwargs: Any) -> str:
         if not isinstance(max_tool_iterations, int) or not 1 <= max_tool_iterations <= 8:
             raise ValueError("工具调用轮数必须在 1 到 8 之间")
+        # 预算统一由 BudgetController 记账：未注入时按本轮参数建一份等价策略，
+        # 行为与原实现（轮数上限 + MAX_CALLS）完全一致。
+        budget = budget or BudgetController(BudgetPolicy(
+            max_iterations=max_tool_iterations, max_tool_calls=self.MAX_CALLS))
         registry = self._registry()
         if (self.tools or self.require_tool) and not registry:
             raise ToolCallingError("没有已授权的只读工具，请检查地图工具配置")
@@ -224,7 +231,7 @@ class SimpleAgent:
         messages = [{"role": "system", "content": system}, *copy.deepcopy(self._history),
                     {"role": "user", "content": input_text}]
         memo, seen_ids = {}, set()
-        successes, total = 0, 0
+        successes = 0
         # 阶段三自愈：按工具计连败，连续 3 次失败自动摘出本轮工具清单。
         fail_streak: dict[str, int] = {}
         for round_index in range(max_tool_iterations + 1):
@@ -249,8 +256,12 @@ class SimpleAgent:
                     raise ToolCallingError("模型未返回有效研究结果")
                 final = response.content
                 break
-            if summarize or total + len(calls) > self.MAX_CALLS:
+            if summarize or not budget.can_afford(len(calls)):
                 raise ToolCallingError("工具调用达到上限，已停止继续执行")
+            try:
+                budget.begin_iteration()
+            except BudgetExceeded as exc:
+                raise ToolCallingError(exc.reason) from exc
             # 整批先检查调用标识；缺失或重复 ID 时不执行，确保每个结果可准确配对。
             batch_ids = set()
             for call in calls:
@@ -265,7 +276,6 @@ class SimpleAgent:
                     raise ToolCallingError("模型返回的工具调用结构或标识无效，已停止执行")
                 batch_ids.add(identity)
             seen_ids.update(batch_ids)
-            total += len(calls)
             assistant = {"role": "assistant", "content": response.content or None, "tool_calls": calls}
             # 部分兼容模型要求回传推理字段；只传给同一模型，不写入公共诊断日志。
             if response.reasoning_content is not None:
@@ -285,6 +295,8 @@ class SimpleAgent:
                 successes += int(ok)
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": content})
                 tool_name = call["function"]["name"]
+                budget.charge(ToolCallRecord(tool=tool_name, ok=ok,
+                                             error_kind=None if ok else "tool_failed"))
                 fail_streak[tool_name] = 0 if ok else fail_streak.get(tool_name, 0) + 1
                 if fail_streak[tool_name] >= QUARANTINE_STREAK and tool_name in registry:
                     provider, kind = registry[tool_name][3]

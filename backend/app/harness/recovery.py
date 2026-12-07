@@ -1,14 +1,15 @@
-"""RecoveryPolicy：失败恢复策略的显式描述（阶段一）。
+"""RecoveryPolicy：失败恢复策略与调度。
 
 现状：修复轮（planning_repair_service）、降级（fallback_plan_service）、
-修订原子回滚（revision_graph）各自为政。本模块先把策略**描述**出来，
-让恢复路径可枚举、可测试；真正的统一调度在阶段二之后按需收编。
+修订原子回滚（revision_graph）各自为政。本模块把策略显式化：按失败类别给出
+恢复链，并提供 dispatch 按链顺序执行——动作不可采用时进入下一步，异常照常上抛
+（是否兜底由调用方的外层异常处理决定）。
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Callable
+from typing import Any, Callable, Optional
 
 
 class RecoveryAction(str, Enum):
@@ -31,7 +32,7 @@ class RecoveryStep:
 
 
 class RecoveryPolicy:
-    """按失败类型给出恢复路径。阶段一为声明式查表，不含执行逻辑。"""
+    """按失败类型给出恢复路径，并按链顺序调度。"""
 
     # 与现有行为一一对应的默认路径（顺序即优先级）
     DEFAULT_CHAIN: tuple[RecoveryStep, ...] = (
@@ -42,12 +43,57 @@ class RecoveryPolicy:
         RecoveryStep(RecoveryAction.ABORT, "以上全部不可行"),
     )
 
+    # 按失败类别的专用链：只保留该场景下真正可用的动作。
+    CHAINS: dict[str, tuple[RecoveryStep, ...]] = {
+        # 规划结果结构不合格：先受限修复一次，再降级为参考计划。
+        "structure": (
+            RecoveryStep(RecoveryAction.REPAIR, "结构校验失败或硬冲突，先做一次受限修复"),
+            RecoveryStep(RecoveryAction.DEGRADE, "修复不可采用，改用模板参考计划"),
+            RecoveryStep(RecoveryAction.ABORT, "降级也不可用"),
+        ),
+        # 修订执行失败：原计划必须保持不变，不做修复轮。
+        "revision_execute": (
+            RecoveryStep(RecoveryAction.ROLLBACK, "修订执行失败——原计划保持不变"),
+            RecoveryStep(RecoveryAction.CLARIFY, "指令无法解析为可执行操作"),
+            RecoveryStep(RecoveryAction.ABORT, "回滚与澄清都不可行"),
+        ),
+        # 修订解析不确定：只能追问，不能猜。
+        "revision_parse": (
+            RecoveryStep(RecoveryAction.CLARIFY, "指令有歧义或无法唯一定位"),
+            RecoveryStep(RecoveryAction.ABORT, "无法澄清"),
+        ),
+        # 上游/联网不可用：直接降级，且必须向用户明示。
+        "upstream": (
+            RecoveryStep(RecoveryAction.DEGRADE, "联网/上游数据不可用，改用缓存或模板"),
+            RecoveryStep(RecoveryAction.ABORT, "降级也不可用"),
+        ),
+    }
+
     def chain_for(self, failure_kind: str) -> tuple[RecoveryStep, ...]:
-        """按失败类别返回候选恢复链（阶段一：全部返回默认链）。"""
-        return self.DEFAULT_CHAIN
+        """按失败类别返回候选恢复链；未登记的类别返回默认链。"""
+        return self.CHAINS.get(failure_kind, self.DEFAULT_CHAIN)
 
     def first_action(self, failure_kind: str) -> RecoveryStep:
         return self.chain_for(failure_kind)[0]
+
+    def dispatch(self, failure_kind: str,
+                 executors: dict[RecoveryAction, Callable[[], Any]],
+                 *, accept: Optional[Callable[[Any], bool]] = None,
+                 ) -> tuple[Optional[RecoveryStep], Any]:
+        """按恢复链顺序执行；返回 (采用的步骤, 结果)，全部不可采用时返回 (None, None)。
+
+        executors 里没有登记的动作直接跳过；accept 返回 False 表示该动作的结果
+        不可采用，继续走下一步。执行器抛出的异常照常上抛，不在这里吞掉。
+        """
+        for step in self.chain_for(failure_kind):
+            executor = executors.get(step.action)
+            if executor is None:
+                continue
+            result = executor()
+            if accept is not None and not accept(result):
+                continue
+            return step, result
+        return None, None
 
     @staticmethod
     def wrap(step: RecoveryStep, executor: Callable[[], object]) -> object:

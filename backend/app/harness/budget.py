@@ -56,6 +56,11 @@ class BudgetController:
             raise BudgetExceeded(
                 f"工具循环轮数已达上限 {limit}（策略: iterations）")
 
+    def can_afford(self, calls: int = 1) -> bool:
+        """本批调用执行前的预检：超出工具调用上限时由调用方整批拒绝。"""
+        limit = self.policy.max_tool_calls
+        return limit is None or self.state.used_tool_calls + calls <= limit
+
     def charge(self, record: ToolCallRecord) -> None:
         """计入一次工具调用。触顶时留痕并抛出。"""
         self.state.used_tool_calls += 1

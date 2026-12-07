@@ -1,6 +1,7 @@
 """逐段切换只改交通与派生合计，不改地点、游玩时长或日期。"""
 from .road_route_service import RoadRouteResolver
 from .trip_quality_service import trip_quality_service
+from ..harness import ActVerifier
 
 LABELS = {"walking": "步行", "cycling": "骑行", "driving": "驾车", "transit": "公共交通"}
 
@@ -29,6 +30,6 @@ def select_transport(plan, request, segment_id, mode):
     # 保留原有跨城费用，仅重算本次改变的市内交通等派生预算。
     count = 2 if request.trip_type == "round_trip" else 1
     intercity = round(plan.budget.intercity_transportation / request.travelers / count) if plan.budget else 0
-    result.budget = trip_quality_service.calculate_budget(result, request, intercity)
+    result.budget = ActVerifier(trip_quality_service).calculate_budget(result, request, intercity)
     # 保留原修改状态；查看交通方案不进入修改确认和版本保存流程。
     return result

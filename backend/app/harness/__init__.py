@@ -1,14 +1,14 @@
-"""Agent Harness：规划/修订双图共用的工程脚手架（阶段一骨架）。
+"""Agent Harness：规划/修订双图共用的工程脚手架。
 
-五件套在本阶段为薄门面，内部委托既有实现，行为零变化：
-- ContextBuilder  (context.py)  上下文组装（阶段二真收编）
-- ToolDispatcher  (tools.py)   SimpleAgent 工具循环包装 + 调用记录
-- ActVerifier     (verify.py)  委托 TripQualityService 的验证入口
-- RecoveryPolicy  (recovery.py) 修复/回滚/降级策略描述
-- BudgetController(budget.py)  轮数/调用次数预算（可注入 SimpleAgent）
+五件套已真收编，行为与收编前等价（提示词逐字节一致、预算上限与原默认值一致）：
+- ContextBuilder  (context.py)  提示词组装的唯一入口，组装即登记溯源并 emit 事件
+- ToolDispatcher  (tools.py)   SimpleAgent 工具循环入口，注入预算
+- ActVerifier     (verify.py)  验证入口门面（委托 TripQualityService）
+- RecoveryPolicy  (recovery.py) 按失败类别给出恢复链并按链调度
+- BudgetController(budget.py)  轮数/调用次数预算，由 SimpleAgent 执行每批工具时记账
 
-设计约定：任何模块不得引入新行为；迁移以等价性测试为准（prompt 逐字节一致、
-测试全绿）。见 docs/agent-arch-plan.md。
+设计约定：harness 只依赖模型层与基础设施，不依赖服务/图模块——依赖方向是
+graphs/services -> harness -> models。见 docs/agent-arch-plan.md。
 """
 from .budget import BudgetController, BudgetPolicy, BudgetExceeded
 from .context import ContextBuilder

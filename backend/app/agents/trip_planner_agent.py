@@ -7,6 +7,7 @@ from typing import Any, Callable, Optional
 from ..infrastructure.applog import get_logger
 from ..infrastructure.simple_agent import SimpleAgent
 from ..infrastructure.llm_client import LLMClient
+from ..harness import ActVerifier, BudgetController, RecoveryAction, RecoveryPolicy, ToolDispatcher
 from ..services.prompt_templates import (
     PlannerPromptTemplate,
     ATTRACTION_AGENT_PROMPT_V2,
@@ -24,6 +25,9 @@ from ..services.plan_response_parser import PlanResponseError, plan_response_par
 from ..services.fallback_plan_service import create_fallback_plan
 
 logger = get_logger(__name__)
+
+# 失败恢复策略：结构不合格先受限修复一次，修复不可采用时保留原计划。
+recovery_policy = RecoveryPolicy()
 
 # ============ Agent提示词（V2 精简版） ============
 # 资料型 Agent 提示词已大幅精简，静态内容剥离到模板模块；
@@ -192,18 +196,21 @@ class MultiAgentTripPlanner:
             if self.needs_repair(trip_plan, request):
                 logger.warning("Validator发现结构性问题，执行一次受限重规划...")
                 self.report_progress(progress_callback, 89, "replanning", "发现结构问题，正在自动修复")
-                repaired_plan = self.repair_plan(request, planner_response)
-                if (
-                    not self.needs_repair(repaired_plan, request)
-                    and self.plan_score(repaired_plan, request) > self.plan_score(trip_plan, request)
-                ):
+                # 恢复链：先走一次受限修复；修复结果不可采用时保留原计划。
+                step, repaired_plan = recovery_policy.dispatch(
+                    "structure",
+                    {RecoveryAction.REPAIR: lambda: self.repair_plan(request, planner_response)},
+                    accept=lambda plan: (not self.needs_repair(plan, request)
+                                         and self.plan_score(plan, request) > self.plan_score(trip_plan, request)),
+                )
+                if step is not None:
                     trip_plan = repaired_plan
                     trip_plan.planning_iterations = 2
                     trip_plan.warnings.append("初始计划未通过结构校验，系统已自动修复一次。")
                 else:
                     trip_plan.warnings.append("自动修复未产生更好的结果，已保留原计划。")
             trip_plan.warnings.extend(degraded_warnings)
-            trip_plan = trip_quality_service.finalize(
+            trip_plan = ActVerifier(trip_quality_service).finalize_plan(
                 trip_plan,
                 request,
                 intercity_cost_per_person=intercity_cost_per_person,
@@ -235,7 +242,7 @@ class MultiAgentTripPlanner:
             self.report_progress(
                 progress_callback, 97, "degraded", f"{active_stage}失败，已生成可用的参考计划"
             )
-            return trip_quality_service.finalize(fallback, request)
+            return ActVerifier(trip_quality_service).finalize_plan(fallback, request)
         finally:
             if request_lock:
                 request_lock.release()
@@ -405,11 +412,14 @@ class MultiAgentTripPlanner:
 
     @staticmethod
     def run_agent_fresh(agent, query: str) -> str:
-        """每次请求使用干净会话，避免不同用户的行程上下文互相污染。"""
+        """每次请求使用干净会话，避免不同用户的行程上下文互相污染。
+
+        统一经 ToolDispatcher 运行：单次运行的轮数/调用预算由 BudgetController 记账。
+        """
         clear_history = getattr(agent, "clear_history", None)
         if callable(clear_history):
             clear_history()
-        return agent.run(query)
+        return ToolDispatcher(agent, BudgetController()).run(query)
 
     @staticmethod
     def friendly_error(exc: Exception | None) -> str:
@@ -481,7 +491,7 @@ class MultiAgentTripPlanner:
             revised.warnings.append(f"已根据修改要求更新：{instruction}")
             self.report_progress(progress_callback, 92, "optimizing", "正在重新计算预算与路线")
             mark_revision_ready(revised)
-            return trip_quality_service.finalize_revision(
+            return ActVerifier(trip_quality_service).finalize_revision(
                 revised,
                 request,
                 intercity_cost_per_person=intercity_cost,

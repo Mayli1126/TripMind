@@ -25,6 +25,7 @@ from ..models.schemas import (
 )
 from .trip_projection_service import project_stored_plan
 from .trip_quality_service import trip_quality_service
+from ..harness import ActVerifier
 
 
 class TripStoreService:
@@ -191,7 +192,7 @@ class TripStoreService:
             from .revision_intent import dependent_days
             changed_days = dependent_days(current_plan, updated_plan, changed_days)
             requested_orders = [[a.name for a in day.attractions] for day in updated_plan.days]
-            updated_plan = trip_quality_service.finalize_revision(
+            updated_plan = ActVerifier(trip_quality_service).finalize_revision(
                 updated_plan,
                 request,
                 changed_days=changed_days,

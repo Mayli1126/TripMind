@@ -21,9 +21,6 @@ from datetime import date, timedelta
 from typing import Any, Optional
 
 from ..models.candidate import CandidatePlace
-from ..harness.context import (_DAY_REGENERATE_PROMPT, _SKELETON_PROMPT,
-                            build_day_regenerate_prompt, build_places_digest,
-                            build_skeleton_prompt)
 from ..models.schemas import Attraction, DayPlan, Hotel, TripPlan, TripRequest
 from .hotel_factory import build_hotel
 from .place_resolver import resolve_place
@@ -96,11 +93,8 @@ def build_day_capacities(
 # 第二步：骨架生成（LLM，只出名称）
 # ---------------------------------------------------------------------------
 
-# 债 10：提示词版本对账。修改 _SKELETON_PROMPT 正文时必须同步把
-# prompt_templates.PROMPT_VERSIONS 里的 day_skeleton +1。
-from .prompt_templates import PROMPT_VERSIONS as _PROMPT_VERSIONS
-
-_SKELETON_PROMPT_VERSION = _PROMPT_VERSIONS["day_skeleton"]
+# 债 10：提示词版本对账。骨架模板正文在 harness/context.py，修改时必须同步把
+# prompt_templates.PROMPT_VERSIONS 里的 day_skeleton +1（组装时由 ContextBuilder 溯源）。
 
 
 
@@ -338,9 +332,8 @@ def _date_index(request: TripRequest, day_date: str) -> int:
 # LLM 调用与编排由 revision_graph.regenerate_days_node 负责，本模块保持无 IO。
 # ---------------------------------------------------------------------------
 
-# 债 10：提示词版本对账。修改 _DAY_REGENERATE_PROMPT 正文时必须同步把
-# prompt_templates.PROMPT_VERSIONS 里的 day_regenerate +1。
-_DAY_REGENERATE_PROMPT_VERSION = _PROMPT_VERSIONS["day_regenerate"]
+# 债 10：提示词版本对账。单日重排模板正文在 harness/context.py，修改时必须同步把
+# prompt_templates.PROMPT_VERSIONS 里的 day_regenerate +1（组装时由 ContextBuilder 溯源）。
 
 
 

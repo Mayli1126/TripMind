@@ -24,10 +24,12 @@ from ..services.candidate_pool_service import apply_candidates_to_plan, render_c
 from ..services.day_pipeline_service import (
     DayPipelineError,
     build_day_capacities,
-    build_skeleton_prompt,
     materialize_skeleton,
     parse_skeleton,
 )
+from ..harness import ActVerifier, ContextBuilder
+
+_context = ContextBuilder()
 from ..services.trip_quality_service import trip_quality_service
 from ..services.hotel_research_service import research_hotels, hotels_digest, bind_hotels_to_plan
 from ..services.tourism_research_service import (
@@ -399,7 +401,7 @@ def generate_plan_node(state: PlanningState, config: RunnableConfig) -> dict:
     try:
         planner.report_progress(callback, 75, "capacity", "正在计算每日时间容量")
         capacities = build_day_capacities(request, context.get("transportation_option"))
-        skeleton_prompt = build_skeleton_prompt(
+        skeleton_prompt = _context.build_skeleton(
             request, capacities,
             context.get("attractions", ""),
             context.get("hotels", ""),
@@ -618,7 +620,7 @@ def budget_confirm_node(state: PlanningState, config: RunnableConfig) -> dict:
         plan.budget
         if plan and plan.budget is not None
         else (
-            trip_quality_service.calculate_budget(plan, request, intercity_cost_per_person=intercity_cost)
+            ActVerifier(trip_quality_service).calculate_budget(plan, request, intercity_cost_per_person=intercity_cost)
             if plan
             else None
         )
@@ -712,7 +714,7 @@ def finalize_plan_node(state: PlanningState, config: RunnableConfig) -> dict:
     request = bind_researched_request(request, context)
 
     planner.report_progress(callback, 93, "optimizing", "正在核对游玩顺序与参考耗时、路线和预算")
-    trip_plan = trip_quality_service.finalize(
+    trip_plan = ActVerifier(trip_quality_service).finalize_plan(
         trip_plan,
         request,
         intercity_cost_per_person=state.get("intercity_cost_per_person", 0),
@@ -929,4 +931,4 @@ def run_planning_graph(
         planner.report_progress(
             progress_callback, 97, "degraded", "规划执行失败，已生成可用的参考计划"
         )
-        return trip_quality_service.finalize(fallback, request)
+        return ActVerifier(trip_quality_service).finalize_plan(fallback, request)

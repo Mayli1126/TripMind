@@ -11,6 +11,7 @@ from .planner_arrangement_service import invoke_planner, PlaceSlot, PARENT_VISIT
 from .day_pipeline_service import candidate_to_attraction
 from .planning_feedback_service import build_planning_feedback, validate_repair_scope, _snapshot_with_ids
 from .trip_quality_service import trip_quality_service
+from ..harness import ActVerifier
 from .tourism_research_service import TourismResearchError
 from .planner_examples import REPAIR_EXAMPLE
 
@@ -360,7 +361,7 @@ def repair_planning_once(plan, request, llm, *, intercity_cost=0):
     prefixes = tuple(f"第 {i + 1} 天" for i in changed)
     proposed.warnings = [w for w in proposed.warnings if not w.startswith(prefixes)]
     try:
-        proposed = trip_quality_service.finalize_revision(proposed, request, changed_days=changed, intercity_cost_per_person=intercity_cost)
+        proposed = ActVerifier(trip_quality_service).finalize_revision(proposed, request, changed_days=changed, intercity_cost_per_person=intercity_cost)
         violations = validate_repair_scope(original, proposed.model_copy(update={"budget": original.budget, "warnings": original.warnings}), feedback)
         final_feedback = build_planning_feedback(proposed, request)
     except Exception as exc:

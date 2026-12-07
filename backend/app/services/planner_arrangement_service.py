@@ -10,9 +10,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .day_pipeline_service import candidate_to_attraction, build_day_capacities, _hotel_for
 from ..models.schemas import TripPlan, DayPlan
-from ..harness.context import (ARRANGEMENT_INSTRUCTION, PARENT_VISIT_POLICY,
-                               build_planner_messages,
-                               build_repair_instruction)
+from ..harness import ContextBuilder
+from ..harness.context import ARRANGEMENT_INSTRUCTION, PARENT_VISIT_POLICY
+
+_context = ContextBuilder()
 from .planner_examples import INITIAL_EXAMPLE
 from ..infrastructure.structured_output import invoke_structured, strip_nulls, structured_enabled
 
@@ -218,7 +219,7 @@ def invoke_planner(llm, instruction, payload, *, example=None, task="arrangement
     """直接调用一次模型，不进入 Agent 自由工具循环或隐式重试。"""
     started = perf_counter()
     options = planner_call_options(llm, task)
-    messages = build_planner_messages(instruction, payload, example)
+    messages = _context.build_planner_messages(instruction, payload, example)
     from .planning_repair_service import record_planning_diagnostic
     record_planning_diagnostic("planner_input", task=task, payload=payload)
     # 首选用 schema 约束解码：键名与类型由解码器锁死，不再靠事后正则修补。
@@ -374,7 +375,7 @@ def arrange_researched_plan(request, context, llm):
         errors = exc.errors(include_input=False) if isinstance(exc, ValidationError) else str(exc)
         record_planning_diagnostic("arrangement_schema_repair", errors=errors)
         # 只修复一次已返回的结构或约束错误；鉴权、超时和截断不会进入此分支。
-        raw = invoke_planner(llm, build_repair_instruction(),
+        raw = invoke_planner(llm, _context.build_repair_instruction(),
             dict(**payload, invalid_output=raw, validation_errors=errors), task="schema_repair")
         arrangement = validate_arrangement(raw, candidates, dates, aliases)
     used = [p.candidate_id for d in arrangement.days for p in d.places]
