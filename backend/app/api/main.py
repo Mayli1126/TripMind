@@ -1,5 +1,7 @@
 """FastAPI主应用"""
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -22,47 +24,10 @@ logger = get_logger(__name__)
 # 获取配置
 settings = get_settings()
 
-# 创建FastAPI应用
-app = FastAPI(
-    title=settings.app_name,
-    version=settings.app_version,
-    description="基于HelloAgents框架的智能旅行规划助手API",
-    docs_url="/docs",
-    redoc_url="/redoc"
-)
-
-# 配置CORS
-app.add_middleware(AuthMiddleware)
-from .request_trace import RequestTraceMiddleware
-app.add_middleware(RequestTraceMiddleware)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.get_cors_origins_list(),
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=['X-Request-ID'],
-)
-
-# 注册路由
-app.include_router(trip.router, prefix="/api")
-app.include_router(poi.router, prefix="/api")
-app.include_router(map_routes.router, prefix="/api")
-app.include_router(library.router, prefix="/api")
-app.include_router(guide.router, prefix="/api")
-app.include_router(planner_chat.router, prefix="/api")
-app.include_router(auth.router, prefix="/api")
-app.include_router(conversations.router, prefix="/api")
-app.include_router(plaza.router, prefix="/api")
-app.include_router(auth.admin_router, prefix="/api")
-app.include_router(admin_llm.router, prefix="/api")
-# 分享页 HTML 壳不在 /api 下：爬虫要拿同源 HTML 才读得到 og 标签。
-app.include_router(share.router)
-
-
-@app.on_event("startup")
-async def startup_event():
-    """应用启动事件"""
+# 生命周期：startup 体在 yield 前、shutdown 体在 yield 后；调用顺序与异常语义与原 @app.on_event 完全一致。
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """应用启动/关闭生命周期（替代已废弃的 @app.on_event）。"""
     auth_service.initialize()
     from ..services.job_submission_service import initialize as initialize_submissions
     initialize_submissions()
@@ -112,10 +77,8 @@ async def startup_event():
         else:
             logger.warning("Redis 不可达，规划暂不可用；请恢复 Redis，或显式设置 REDIS_ENABLED=false 后重启。")
 
+    yield
 
-@app.on_event("shutdown")
-async def shutdown_event():
-    """应用关闭事件"""
     logger.info("\n" + "="*60)
     logger.info("应用正在关闭...")
     logger.info("="*60 + "\n")
@@ -131,6 +94,45 @@ async def shutdown_event():
     provider_guard.close()
     from ..infrastructure.mcp_client import shutdown_amap_manager
     await run_in_threadpool(shutdown_amap_manager)
+
+
+# 创建FastAPI应用
+app = FastAPI(
+    title=settings.app_name,
+    version=settings.app_version,
+    description="TripMind 智能旅行规划 API",
+    docs_url="/docs",
+    redoc_url="/redoc",
+    lifespan=lifespan,
+)
+
+# 配置CORS
+app.add_middleware(AuthMiddleware)
+from .request_trace import RequestTraceMiddleware
+app.add_middleware(RequestTraceMiddleware)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.get_cors_origins_list(),
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=['X-Request-ID'],
+)
+
+# 注册路由
+app.include_router(trip.router, prefix="/api")
+app.include_router(poi.router, prefix="/api")
+app.include_router(map_routes.router, prefix="/api")
+app.include_router(library.router, prefix="/api")
+app.include_router(guide.router, prefix="/api")
+app.include_router(planner_chat.router, prefix="/api")
+app.include_router(auth.router, prefix="/api")
+app.include_router(conversations.router, prefix="/api")
+app.include_router(plaza.router, prefix="/api")
+app.include_router(auth.admin_router, prefix="/api")
+app.include_router(admin_llm.router, prefix="/api")
+# 分享页 HTML 壳不在 /api 下：爬虫要拿同源 HTML 才读得到 og 标签。
+app.include_router(share.router)
 
 
 @app.get("/")

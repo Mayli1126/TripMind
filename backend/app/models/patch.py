@@ -54,6 +54,10 @@ class PatchOperation(BaseModel):
     budget_amount: Optional[int] = Field(default=None, ge=0, le=1_000_000, description="change_budget 时的预算上限（元）")
     swap_with_day_index: Optional[int] = Field(default=None, ge=0, description="swap_days 时的对调目标日")
     reason: str = Field(default="", description="该操作的简短原因，用于差异预览展示")
+    # 破坏性/全局 op（change_budget/swap_days/change_hotel）需逐字复制的用户本轮原话片段；
+    # 代码只在"用户本轮 instruction"里做子串校验（见 revision_intent.grounding_violations），
+    # 防止攻略正文/会话摘要里的注入文本冒充依据。可选字段，旧 JSON 无此字段 → None（向后兼容）。
+    source_quote: Optional[str] = Field(default=None, max_length=400, description="受保护 op 的用户原话逐字片段")
 
     @model_validator(mode="after")
     def _check_required_fields(self) -> "PatchOperation":

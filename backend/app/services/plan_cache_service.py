@@ -31,6 +31,37 @@ _inflight: dict[tuple[str, str], threading.Event] = {}
 _stats_lock = threading.Lock()
 _stats: Counter = Counter()
 
+# 建表一次化：此前 CREATE TABLE 内联在 cache_get/cache_put 每次调用里，把读变成写事务、抢写锁。
+# 改为"按库路径懒建一次"：_schema_done 记录已建过的库路径，同路径后续不再发 DDL。
+# 双检锁保证并发首访只建一次；DDL 抛错不置位、下次重试（不把失败缓存成"已初始化"）。
+_schema_lock = threading.Lock()
+_schema_done: "str | None" = None
+
+
+def reset_schema_guard_for_tests() -> None:
+    """仅测试用：清掉"已建表"标记，使下一次调用重新走 _ensure_schema。"""
+    global _schema_done
+    with _schema_lock:
+        _schema_done = None
+
+
+def _ensure_schema(db) -> None:
+    """在当前连接 db 上确保 plan_query_cache 存在（按库路径每进程一次）。
+
+    IF NOT EXISTS 幂等；成功才把 _schema_done 置为该库路径。库路径变化（如测试换临时库）
+    自然触发重建一次。DDL 失败原样上抛、不置位。调用方持有并传入自己的连接 db。
+    """
+    global _schema_done
+    target = str(application_database.path)
+    if _schema_done == target:
+        return
+    with _schema_lock:
+        if _schema_done == target:
+            return
+        db.execute("CREATE TABLE IF NOT EXISTS plan_query_cache "
+                   "(kind TEXT, key TEXT, expires REAL, payload TEXT, PRIMARY KEY(kind, key))")
+        _schema_done = target
+
 
 def cache_stats() -> dict:
     """按 kind 汇总命中/未命中/空结果/合并等待次数，供线上与压测观察。"""
@@ -89,8 +120,7 @@ def cache_get(kind: str, key: str):
         return None
     now = time.time()
     with application_database.connection() as db:
-        db.execute("CREATE TABLE IF NOT EXISTS plan_query_cache "
-                   "(kind TEXT, key TEXT, expires REAL, payload TEXT, PRIMARY KEY(kind, key))")
+        _ensure_schema(db)
         row = db.execute("SELECT payload, expires FROM plan_query_cache WHERE kind=? AND key=?",
                          (kind, key)).fetchone()
     if not row or row[1] <= now:
@@ -110,8 +140,7 @@ def cache_put(kind: str, key: str, payload_obj, *, ttl: float | None = None) -> 
     ttl *= random.uniform(1 - _TTL_JITTER, 1 + _TTL_JITTER)
     payload = json.dumps(payload_obj, ensure_ascii=False)
     with application_database.connection() as db:
-        db.execute("CREATE TABLE IF NOT EXISTS plan_query_cache "
-                   "(kind TEXT, key TEXT, expires REAL, payload TEXT, PRIMARY KEY(kind, key))")
+        _ensure_schema(db)
         db.execute("DELETE FROM plan_query_cache WHERE expires<=?", (time.time(),))
         db.execute("INSERT OR REPLACE INTO plan_query_cache VALUES(?,?,?,?)",
                    (kind, key, time.time() + ttl, payload))

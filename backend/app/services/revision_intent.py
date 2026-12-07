@@ -1,5 +1,6 @@
 """快速识别明确地点名称的排序指令，只覆盖有把握的有限表达。"""
 import re
+import unicodedata
 from collections import Counter
 
 from ..models.patch import PlanPatch, PatchOperation
@@ -7,6 +8,50 @@ from ..models.patch import PlanPatch, PatchOperation
 
 class ClarificationNeeded(ValueError):
     pass
+
+
+# ---- 破坏性/全局 op 的用户原话 grounding（P0-2，A 方案：只做子串命中，不判否定）----
+# 这些 op 影响全程/成本/整天结构，正常局部修改不会顺带触发，最易被攻略正文或会话摘要里的
+# 注入文本误导。要求模型逐字复制"用户本轮 instruction"的片段作依据；代码只把 source_quote
+# 归一化后在【本轮 instruction】里做子串校验——绝不含 conversation_context / 计划骨架 /
+# 地点 description，这样注入文本无论出现在哪都当不了依据。残余风险：模型对"不要改预算"这类
+# 否定若误吐 op，子串仍会命中；该语义判断归模型 + 用户 diff 确认，不在此处做否定启发
+# （"预算不超过2000"这类肯定诉求会被误杀）。
+PROTECTED_GROUNDED_OPS = frozenset({"change_budget", "swap_days", "change_hotel"})
+_SOURCE_QUOTE_MAX = 200
+_SOURCE_QUOTE_MIN = 6   # 归一化后的最小字符数：挡掉"换"/"改预算"这类泛化短串冒充依据
+_GROUNDING_PUNCT_DROP = set(" \t\r\n，。！？；：、\"'`()（）,.!?;:…—－-《》<>【】[]{}*#·、")
+
+
+def _norm_for_grounding(text: str) -> str:
+    """NFKC 全半角 → 小写 → 去空白与常见中英标点。仅用于子串比较，不改变原文。"""
+    if not text:
+        return ""
+    text = unicodedata.normalize("NFKC", text).lower()
+    return "".join(ch for ch in text if ch not in _GROUNDING_PUNCT_DROP)
+
+
+def grounding_violations(patch: PlanPatch, instruction: str) -> list[str]:
+    """返回缺少用户原话依据的受保护 op 名列表。开关关闭或无受保护 op → []。
+
+    fail-closed：instruction 为空（手动/评测直调场景）时任何受保护 op 都算无依据。
+    只做"本轮 instruction 子串命中"，不判否定/语义（见上方残余风险说明）。
+    """
+    from ..config import get_settings
+
+    if not get_settings().revision_ground_dangerous_ops:
+        return []
+    hay = _norm_for_grounding(instruction)
+    bad: list[str] = []
+    for op in patch.operations:
+        if op.op not in PROTECTED_GROUNDED_OPS:
+            continue
+        quote = _norm_for_grounding((op.source_quote or "")[:_SOURCE_QUOTE_MAX])
+        # 长度门槛只挡泛化短串；它保证 quote 是本轮原话的片段，但不证明 quote 与 op 载荷
+        # （金额 / 酒店名 / 两天日期）语义一致——载荷绑定是后续 P0-3 的事，本轮不做。
+        if len(quote) < _SOURCE_QUOTE_MIN or quote not in hay:
+            bad.append(op.op)
+    return bad
 
 
 def _day(value):

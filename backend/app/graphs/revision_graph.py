@@ -312,6 +312,13 @@ _PARSE_ERROR_MESSAGES = {
     "parse_failed": "未能可靠解析本次修改，请明确景点名称、日期和目标位置后重试，原计划未改变。",
 }
 
+# P0-2：受保护 op（change_budget/swap_days/change_hotel）缺用户原话依据时的固定文案。
+# 走 clarify_needed（与 out_of_scope/parse 失败同状态），保留原计划、不部分应用。
+_GROUNDING_REJECT_MESSAGE = (
+    "本次修改涉及预算/换酒店/整天对调等全局调整，需要在你的要求里有对应的原话依据；"
+    "已保留原计划，请补充说明要改的部分，或去掉这部分要求。"
+)
+
 
 def parse_patch_node(state: RevisionState, config: RunnableConfig) -> dict:
     """LLM 转译：修改指令 -> PlanPatch / RegenerateRequest。失败通过 patch_error 传递给降级边。"""
@@ -451,6 +458,16 @@ def apply_patch_node(state: RevisionState, config: RunnableConfig) -> dict:
     patch: PlanPatch = state["plan_patch"]
     # 请求携带的攻略候选：add/replace 可按 replacement_candidate_id 直取已校准地点
     candidates = getattr(state.get("request"), "candidate_places", None)
+
+    # P0-2 grounding 闸门：受保护 op 必须在【本轮用户原话】里有逐字依据，否则整单拒绝、保留原计划。
+    # 放在 apply_plan_patch 之前，确保未 grounded 的注入 op 绝不部分生效（见 patch_service 文档说明）。
+    from ..services.revision_intent import grounding_violations
+    if grounding_violations(patch, state.get("revision_instruction", "")):
+        preserved = reject_revision(plan, _GROUNDING_REJECT_MESSAGE)
+        preserved.revision_status = "clarify_needed"
+        _emit_parse_trace("clarify", ops=[op.op for op in patch.operations], used_fast=False)
+        _report(callback, 90, "rejected", "全局改动缺少用户原话依据，已保留原计划")
+        return {"result": preserved}
 
     _report(callback, 65, "patching", "正在应用修改")
     new_plan, issues = apply_plan_patch(
@@ -728,13 +745,6 @@ def build_revision_graph():
         # 重排失败：result 已是保留的原计划，跳过 finalize（finalize 需要 patched_plan）
         return "finalize" if state.get("patched_plan") is not None else "end"
 
-    def abort_revision(state, config):
-        error = state.get("patch_error") or "修改未完成，原计划保持不变。"
-        message = error.split(": ", 1)[-1]
-        result = reject_revision(state["plan"], message)
-        if error.startswith(("clarify:", "out_of_scope:")):
-            result.revision_status = "clarify_needed"
-        return {"result": result}
     builder.add_node("abort_revision", abort_revision)
     builder.add_edge(START, "parse_patch")
     builder.add_conditional_edges("parse_patch", route_after_parse,

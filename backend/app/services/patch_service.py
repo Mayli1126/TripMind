@@ -284,6 +284,11 @@ def apply_plan_patch(
     candidates：请求携带的攻略候选，add/replace 按 replacement_candidate_id 直取。
     current_version：行程库当前版本号（乐观锁）。提供时与 patch.base_version 比对，
     不等说明行程在编辑期间被别处更新过，拒绝本次修改防覆盖。
+
+    硬前提（P0-2）：受保护 op（change_budget/swap_days/change_hotel）必须由调用方在传入前
+    先做"用户本轮原话 grounding"（见 revision_intent.grounding_violations）；本函数只做结构
+    校验与确定性应用，不重复该检查。当前唯一经模型解析的调用点 revision_graph.apply_patch_node
+    已在调用本函数前完成 grounding；手动入口 ManualRevisionRequest 的 op 白名单不含受保护 op。
     """
     ensure_stable_ids(plan)
     issues: list[PlanIssue] = []

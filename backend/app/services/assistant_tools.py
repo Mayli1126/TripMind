@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 from datetime import datetime
 from typing import Any, Callable, Optional
@@ -161,8 +162,51 @@ def _parse_research(raw: str) -> dict[str, Any]:
     return {"mode": "structured", "facts": facts, "suggestions": suggestions}
 
 
+# ---- 联网研究建表一次化（P1-2）----
+# web_research_cache / web_research_budget 此前内联 CREATE TABLE，每次联网调用抢写锁。
+# 改为按"表名+库身份"进程级 once：首访建一次，IF NOT EXISTS 幂等，DDL 失败不置位、下次重试。
+_schema_guard_lock = threading.Lock()
+_schema_guard_done: set = set()
+
+
+def _schema_target() -> str:
+    """数据库身份字符串，作为 once 键的一部分。
+
+    生产 application_database 是带 .path 的单例，永远走字符串键；测试假库(_TempDatabase)
+    无 .path 但有 ._path，退而用它。id() 兜底只在"既无 .path 也无 ._path、且非
+    ApplicationDatabase 的测试假对象"时才命中。_schema_guard_done 会随不同库路径增长——
+    生产只有一个路径、测试用临时库，规模可忽略；需重置调 reset_web_research_schema_for_tests()，
+    不做额外淘汰逻辑。
+    """
+    return str(getattr(application_database, "path", None)
+               or getattr(application_database, "_path", None)
+               or f"obj-{id(application_database)}")
+
+
+def _ensure_schema(db, table: str, ddl: str) -> None:
+    """在当前连接 db 上确保 table 存在（每库每表进程内一次）。
+
+    双检锁；db.execute 抛错原样上抛、不置位，下次调用重试。见 _schema_target 的键说明。
+    """
+    key = f"{table}@{_schema_target()}"
+    if key in _schema_guard_done:
+        return
+    with _schema_guard_lock:
+        if key in _schema_guard_done:
+            return
+        db.execute(ddl)
+        _schema_guard_done.add(key)
+
+
+def reset_web_research_schema_for_tests() -> None:
+    """仅测试用：清空 once 标记，使下一调用重新建表。"""
+    with _schema_guard_lock:
+        _schema_guard_done.clear()
+
+
 def _web_research_budget(db, day: str, limit: int) -> int:
-    db.execute("CREATE TABLE IF NOT EXISTS web_research_budget (day TEXT PRIMARY KEY, used INTEGER NOT NULL, last_at REAL NOT NULL)")
+    _ensure_schema(db, "web_research_budget",
+                   "CREATE TABLE IF NOT EXISTS web_research_budget (day TEXT PRIMARY KEY, used INTEGER NOT NULL, last_at REAL NOT NULL)")
     row = db.execute("SELECT used FROM web_research_budget WHERE day=?", (day,)).fetchone()
     used = int(row[0]) if row else 0
     if used >= limit:
@@ -181,7 +225,8 @@ def _web_research(query: str) -> str:
     cache_hours = float(os.getenv("WEB_RESEARCH_CACHE_HOURS") or 24)
     key = hashlib.sha256(query.encode()).hexdigest()
     with application_database.connection() as db:
-        db.execute("CREATE TABLE IF NOT EXISTS web_research_cache (key TEXT PRIMARY KEY, expires REAL NOT NULL, payload TEXT NOT NULL)")
+        _ensure_schema(db, "web_research_cache",
+                       "CREATE TABLE IF NOT EXISTS web_research_cache (key TEXT PRIMARY KEY, expires REAL NOT NULL, payload TEXT NOT NULL)")
         cached = db.execute("SELECT payload FROM web_research_cache WHERE key=? AND expires>?",
                             (key, time.time())).fetchone()
         if cached:

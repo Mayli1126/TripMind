@@ -13,8 +13,10 @@ from __future__ import annotations
 import os
 import threading
 import time
+import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 import httpx
 from openai import APIConnectionError, APITimeoutError, BadRequestError, OpenAI
@@ -22,6 +24,32 @@ from openai import APIConnectionError, APITimeoutError, BadRequestError, OpenAI
 from . import llm_meter
 
 _RETRYABLE_CAUSES = (APITimeoutError, APIConnectionError)
+
+# 代理损坏标志：进程内共享（模块级 Event），所有 LLMClient 实例统一读写。
+# 一旦某次可重试异常确认"对当前 base_url 实际生效的代理"（env 或 Windows 注册表，
+# 与 httpx 同源）把请求卡住，后续调用直接走直连，不再逐个实例重复探测。
+_PROXY_BROKEN = threading.Event()
+
+
+def reset_proxy_broken() -> None:
+    """测试隔离用：显式清除进程内共享标志。__init__/shutdown 不再隐式清它。"""
+    _PROXY_BROKEN.clear()
+
+
+def _has_effective_proxy(url: str) -> bool:
+    """判定"对 url 当前是否真的会走代理"，与 httpx 行为对齐（httpx 也用 getproxies，含 Windows 注册表）。
+    host 为空、被 NO_PROXY 覆盖、或 getproxies/proxy_bypass 抛任何异常，一律按"无生效代理"返回 False，
+    绝不吞掉或替换原始 LLM 异常。"""
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname
+        if not host or urllib.request.proxy_bypass(host):
+            return False
+        scheme = parsed.scheme or "https"
+        proxies = urllib.request.getproxies()
+        return bool(proxies.get(scheme) or proxies.get("all"))
+    except Exception:
+        return False
 
 
 def _is_retryable(exc: BaseException) -> bool:
@@ -84,7 +112,8 @@ class LLMClient:
         self.provider = "custom"
         self._direct_client: Optional[OpenAI] = None
         self._direct_lock = threading.Lock()
-        self._proxy_broken = False
+        # 不在这里初始化 _proxy_broken：它是进程内共享标志（见 _PROXY_BROKEN），
+        # 在 __init__ 里赋值会把别的实例已判定的"代理已坏"错误清零。
 
     # ------------------------------------------------------------------
     def _make_direct_client(self) -> OpenAI:
@@ -106,6 +135,18 @@ class LLMClient:
             if self._direct_client is None:
                 self._direct_client = self._make_direct_client()
             return self._direct_client
+
+    @property
+    def _proxy_broken(self) -> bool:
+        """进程内共享的代理损坏标志（读写兼容既有"按实例属性用 _proxy_broken"的调用与测试）。"""
+        return _PROXY_BROKEN.is_set()
+
+    @_proxy_broken.setter
+    def _proxy_broken(self, value: bool) -> None:
+        if value:
+            _PROXY_BROKEN.set()
+        else:
+            _PROXY_BROKEN.clear()
 
     @staticmethod
     def _usage_numbers(usage: Any) -> tuple[int, int, int]:
@@ -207,9 +248,9 @@ class LLMClient:
             return self._invoke_untraced(messages,**kwargs)
 
     def invoke_result_once(self, messages: list[dict], **kwargs: Any) -> LLMResult:
-        """有明确等待预算的结构化任务只请求一次，超时不再切直连重发。"""
+        """有明确等待预算的结构化任务只请求一次；仅当确有生效代理、且首次因代理超时时，切直连重发一次。"""
         from .task_trace import span
-        from .provider_guard import provider_guard
+        from .provider_guard import provider_guard, ProviderBusyError
         client = self._get_direct_client() if self._proxy_broken else self._client
         with span('llm', 'structured_once', model=self.model[:100]):
             started = time.perf_counter()
@@ -220,6 +261,39 @@ class LLMClient:
             except BaseException as exc:
                 self._meter(started=started, messages=messages, ok=False,
                             error_type=type(exc).__name__)
+                # 可重试 + 该实例此前未判代理坏 + 对 base_url 确有生效代理(未被 NO_PROXY 覆盖) 才切直连重发一次；
+                # 无生效代理的普通上游超时不重发，避免把一次调用翻成两次付费；400 等不可重试异常原样抛给 structured 的降级链。
+                if _is_retryable(exc) and not self._proxy_broken and _has_effective_proxy(self.base_url):
+                    self._proxy_broken = True
+                    from .task_trace import emit
+                    emit('llm', 'provider_retry', 'retrying', reason='switch_direct',
+                         path='once', error_type=type(exc).__name__)
+                    started2 = time.perf_counter()
+                    try:
+                        # 旧 slot 已在其 __exit__ 退出（含 timeout 触发的 ~2s cooldown）；此处独占新 slot，非流式重发，
+                        # 参数与首次完全一致（含 response_format），确保 raw.usage 计量不丢。
+                        with provider_guard.slot('llm', self.api_key, self.base_url):
+                            direct = self._get_direct_client().chat.completions.create(
+                                model=self.model, messages=messages,
+                                temperature=self.temperature, **kwargs)
+                    except ProviderBusyError as busy:
+                        # 准入被冷却/并发挡回（含 create 成功后租约丢失）：顶层保留原始超时原因，
+                        # busy 只作 __cause__，不把"代理超时"的排障线索替换成"上游服务繁忙"。
+                        self._meter(started=started2, messages=messages, ok=False,
+                                    error_type=type(busy).__name__)
+                        raise exc from busy
+                    except BaseException as retry_exc:
+                        # 直连本身失败：抛出直连那次的异常，原始超时作为 __cause__ 可追溯。
+                        self._meter(started=started2, messages=messages, ok=False,
+                                    error_type=type(retry_exc).__name__)
+                        raise retry_exc from exc
+                    choice = direct.choices[0]
+                    content = choice.message.content or ""
+                    self._meter(started=started2, messages=messages,
+                                usage=getattr(direct, "usage", None), content=content)
+                    return LLMResult(content=content, raw=direct,
+                                     finish_reason=choice.finish_reason,
+                                     reasoning_content=getattr(choice.message, "reasoning_content", None))
                 raise
         choice = response.choices[0]
         content = choice.message.content or ""
@@ -289,4 +363,4 @@ class LLMClient:
     def shutdown(self) -> None:  # 预留：统一资源清理入口
         with self._direct_lock:
             self._direct_client = None
-            self._proxy_broken = False
+            # 不重置共享的代理损坏标志：它是进程级状态，单实例 shutdown 无权清全进程判定。

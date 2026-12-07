@@ -25,7 +25,7 @@ class Settings(BaseSettings):
     """应用配置"""
 
     # 应用基本配置
-    app_name: str = "HelloAgents智能旅行助手"
+    app_name: str = "TripMind"
     app_version: str = "1.0.0"
     debug: bool = False
 
@@ -65,6 +65,9 @@ class Settings(BaseSettings):
     llm_max_tokens: int = 8192
     planning_tips_mode: str = 'rules'  # rules省去收尾模型调用；llm恢复模型润色
     skeleton_direct_enabled: bool = True
+    # P0-2：修订链路里 change_budget/swap_days/change_hotel 必须有"用户本轮原话"依据，否则整单拒绝。
+    # 默认开；置 false 回到旧行为（仅 budget_amount 等存在性校验）。见 revision_intent.grounding_violations。
+    revision_ground_dangerous_ops: bool = True
     advisory_cache_hours: int = 6
     advisory_provider_url: str = ''  # 部署者配置的官方政策JSON适配服务，非任意网页抓取
     advisory_official_hosts: str = ''  # 允许声明官方政策的精确来源域名，逗号分隔
