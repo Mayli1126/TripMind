@@ -104,6 +104,22 @@ def _require_admin(request: Request) -> None:
         raise HTTPException(403, '需要管理员权限')
 
 
+@admin_router.get('/metrics/summary')
+def admin_metrics_summary(request: Request):
+    """看板指标卡 + 漏斗 + 健康灯条（2.3b）。"""
+    _require_admin(request)
+    from ...services.admin_metrics_service import summary
+    return summary()
+
+
+@admin_router.get('/metrics/timeseries')
+def admin_metrics_timeseries(request: Request, days: int = 7):
+    """看板按日趋势（2.3b）：业务计数 + LLM 调用与花费。"""
+    _require_admin(request)
+    from ...services.admin_metrics_service import timeseries
+    return timeseries(days=days)
+
+
 @admin_router.get('/dead-letters')
 def admin_dead_letters(request: Request, count: int = 50):
     """列出死信队列（债 2：以前死信只有写入方和指标读数，管理员想救任务只能去 Redis 里翻）。"""
