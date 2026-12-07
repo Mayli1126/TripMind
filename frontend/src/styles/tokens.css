@@ -1,0 +1,38 @@
+/* TripMind 设计 token：全站统一的青灰配色、圆角与阴影。
+   页面样式一律引用这里的变量，不再各写一套色值。 */
+:root {
+  /* 文字与线条 */
+  --tm-ink: #1f3a44;
+  --tm-ink-2: #29444e;
+  --tm-text: #5c7884;
+  --tm-muted: #8a9da6;
+  --tm-faint: #a9b8be;
+  --tm-line: #e2eaed;
+  --tm-line-soft: #eef3f5;
+
+  /* 强调色（主按钮、选中态、链接） */
+  --tm-accent: #2f8f9c;
+  --tm-accent-soft: #4eafb9;
+  --tm-accent-wash: #f1f8f9;
+
+  /* 背景与卡片 */
+  --tm-bg: #f6f9fa;
+  --tm-surface: #ffffff;
+  --tm-deep: #16303a;
+
+  /* 语义色 */
+  --tm-ok: #4f9683;
+  --tm-warn: #a9834f;
+  --tm-danger: #b07157;
+
+  /* 形状 */
+  --tm-radius-sm: 10px;
+  --tm-radius: 16px;
+  --tm-radius-lg: 24px;
+  --tm-shadow: 0 18px 60px rgba(41, 73, 83, .08);
+  --tm-shadow-sm: 0 6px 24px rgba(41, 73, 83, .06);
+
+  /* 版心 */
+  --tm-container: 1240px;
+  --tm-gutter: 28px;
+}

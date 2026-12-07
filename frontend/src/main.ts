@@ -1,6 +1,7 @@
 import { createApp } from 'vue'
 import { createRouter, createWebHistory } from 'vue-router'
 import 'ant-design-vue/dist/reset.css'
+import './styles/tokens.css'
 import App from './App.vue'
 import { authState, initializeAuth, sessionExpired } from './services/auth'
 
