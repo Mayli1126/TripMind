@@ -16,6 +16,7 @@ from datetime import date, timedelta
 from typing import Any, Optional
 
 from ..config import get_settings
+from .redis_primitives import DelayQueue, RedisLock
 
 _STREAM = "trip:jobs"
 _GROUP = "planner"
@@ -23,6 +24,7 @@ _CONSUMER = f"{socket.gethostname()}-{os.getpid()}-{uuid4().hex[:8]}"
 _DEAD = "trip:jobs:dead"
 _RETRY = "trip:retry"
 _JOB_TTL = 24 * 3600
+_LEASE_TTL = 45
 _MAX_RETRIES = 3
 
 _client = None
@@ -143,10 +145,19 @@ def ack_job(message_id: str) -> None:
         pipe.execute()
 
 
+def _retry_queue():
+    """任务退避重试用的延迟队列（通用原语，业务语义留在本模块）。"""
+    return DelayQueue(_get_client(), _RETRY)
+
+
+def _job_lock(job_id: str):
+    """worker 执行租约锁。"""
+    return RedisLock(_get_client(), f'trip:job:{job_id}:lease', ttl=_LEASE_TTL)
+
+
 def schedule_retry(job_id: str, job_type: str, payload: dict[str, Any],
                    attempt: int) -> bool:
     """退避重试：score=下次重试时间戳；超过上限进死信。返回是否还会重试。"""
-    import time
     client = _get_client()
     if attempt >= _MAX_RETRIES:
         client.xadd(_DEAD, {
@@ -165,23 +176,15 @@ def schedule_retry(job_id: str, job_type: str, payload: dict[str, Any],
             {"job_id": job_id, "type": job_type, "payload": retry_payload, "attempt": attempt + 1},
             ensure_ascii=False, default=str,
         )
-    from redis.exceptions import WatchError
     key=f'trip:job:{job_id}'
-    with client.pipeline() as pipe:
-        try:
-            pipe.watch(key)
-            if pipe.hget(key,'status') not in {'running','retrying'}:
-                return False
-            previous=pipe.hget(key,'retry_member')
-            pipe.multi()
-            if previous:
-                pipe.zrem(_RETRY, previous)
-            pipe.zadd(_RETRY,{member:time.time()+delay})
-            pipe.hset(key,'retry_member',member)
-            pipe.execute()
-        except WatchError:
-            return False
-    return True
+    return _retry_queue().schedule(
+        member,
+        time.time() + delay,
+        replace=lambda pipe: pipe.hget(key, 'retry_member'),
+        guard=lambda pipe: pipe.hget(key, 'status') in {'running', 'retrying'},
+        extra_watch=(key,),
+        apply=lambda pipe: pipe.hset(key, 'retry_member', member),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -260,74 +263,55 @@ def replay_dead_letter(entry_id: str) -> dict[str, Any]:
 
 def pop_due_retries() -> list[dict[str, Any]]:
     """取出到期重试任务。"""
-    import time
-    client = _get_client()
-    items = client.zrangebyscore(_RETRY, 0, time.time())
-    if not items:
-        return []
-    # 发布与移除在同一事务中完成，避免在 ZREM 和 XADD 之间丢失重试任务。
-    moved=[]
-    from redis.exceptions import WatchError
-    for item in items:
-        with client.pipeline() as pipe:
-            try:
-                data=json.loads(item)
-                key=f"trip:job:{data['job_id']}"
-                pipe.watch(_RETRY, _STREAM, key)
-                score=pipe.zscore(_RETRY,item)
-                if score is None or score>time.time():
-                    pipe.unwatch(); continue
-                if pipe.hget(key,'status') in {'completed','failed','cancelled','cancelling',None}:
-                    pipe.multi(); pipe.zrem(_RETRY,item); pipe.execute(); continue
-                if pipe.xlen(_STREAM) >= get_settings().job_queue_capacity:
-                    pipe.unwatch(); continue
-                pipe.multi()
-                pipe.xadd(_STREAM,{'job_id':data['job_id'],'type':data['type'],
-                    'payload':json.dumps({**data['payload'],'attempt':data['attempt']},ensure_ascii=False)})
-                pipe.zrem(_RETRY,item)
-                pipe.hdel(key,'retry_member')
-                pipe.hset(key,'queued_at',str(time.time()))
-                pipe.execute(); moved.append(data)
-            except WatchError:
-                continue
-    return moved
+    queue = _retry_queue()
+
+    def decide(pipe, member):
+        data = json.loads(member)
+        key = f"trip:job:{data['job_id']}"
+        if pipe.hget(key, 'status') in {'completed', 'failed', 'cancelled', 'cancelling', None}:
+            # 任务已终态或记录已过期：只把这条重试记录清掉，不再入队。
+            return (lambda p: p.zrem(_RETRY, member)), None
+        if pipe.xlen(_STREAM) >= get_settings().job_queue_capacity:
+            return None  # 队列已满：保留记录，下一轮再试。
+        # 发布与移除在同一事务中完成，避免在 ZREM 和 XADD 之间丢失重试任务。
+        def move(p):
+            p.xadd(_STREAM, {'job_id': data['job_id'], 'type': data['type'],
+                'payload': json.dumps({**data['payload'], 'attempt': data['attempt']},
+                                      ensure_ascii=False)})
+            p.zrem(_RETRY, member)
+            p.hdel(key, 'retry_member')
+            p.hset(key, 'queued_at', str(time.time()))
+        return move, data
+
+    return [data for data in queue.claim_due(
+        decide=decide,
+        extra_watch=lambda member: (_STREAM, f"trip:job:{json.loads(member)['job_id']}"),
+    ) if data is not None]
 
 
 def owns_job_lease(job_id, token):
-    return _get_client().get(f'trip:job:{job_id}:lease') == token
+    return _job_lock(job_id).owns(token)
 
 
 def acquire_job_lease(job_id, token):
-    return bool(_get_client().set(f'trip:job:{job_id}:lease',token,nx=True,ex=45))
+    return _job_lock(job_id).acquire(token)
 
 
 def release_job_lease(job_id, token):
-    client=_get_client()
-    from redis.exceptions import WatchError
-    with client.pipeline() as pipe:
-        try:
-            key=f'trip:job:{job_id}:lease'; pipe.watch(key)
-            if pipe.get(key)!=token:
-                pipe.unwatch(); return False
-            pipe.multi(); pipe.delete(key); pipe.execute(); return True
-        except WatchError:
-            return False
+    return _job_lock(job_id).release(token)
 
 
 def heartbeat_job(job_id, token, message_id):
-    from redis.exceptions import WatchError
-    client=_get_client(); key=f'trip:job:{job_id}:lease'
-    with client.pipeline() as pipe:
-        try:
-            pipe.watch(key)
-            if pipe.get(key)!=token:
-                pipe.unwatch(); return False
-            pipe.multi(); pipe.expire(key,45)
-            pipe.hset(f'trip:job:{job_id}',mapping={'heartbeat_at':str(time.time()),'worker_id':_CONSUMER,'run_id':token})
-            pipe.xclaim(_STREAM,_GROUP,_CONSUMER,min_idle_time=0,message_ids=[message_id],justid=True)
-            pipe.execute(); return True
-        except WatchError:
-            return False
+    key = f'trip:job:{job_id}'
+    return _job_lock(job_id).extend(
+        token,
+        apply=lambda pipe: (
+            pipe.hset(key, mapping={'heartbeat_at': str(time.time()),
+                                    'worker_id': _CONSUMER, 'run_id': token}),
+            pipe.xclaim(_STREAM, _GROUP, _CONSUMER, min_idle_time=0,
+                        message_ids=[message_id], justid=True),
+        ),
+    )
 
 
 _RECLAIM_CURSOR='0-0'

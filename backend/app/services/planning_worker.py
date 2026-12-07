@@ -14,7 +14,7 @@ _LAST_RECLAIM=0.0
 
 def worker_status():
     return {"running":_THREAD is not None and _THREAD.is_alive() and not _STOP.is_set(),
-            "consumer":redis_client._CONSUMER,"lease_seconds":45,"reclaim_idle_seconds":60}
+            "consumer":redis_client._CONSUMER,"lease_seconds":redis_client._LEASE_TTL,"reclaim_idle_seconds":60}
 
 
 def _execute(message_id, fields, recovered=False):
