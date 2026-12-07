@@ -39,6 +39,7 @@ backend/tests/
 backend/.uv-cache/
 backend/.uv-tools/
 backend/.uv-bin/
+backend/.uv-tmp/
 
 # ============================================================
 # Python
