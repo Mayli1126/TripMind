@@ -607,31 +607,12 @@ class MultiAgentTripPlanner:
         return query
 
     def needs_repair(self, plan: TripPlan, request: TripRequest) -> bool:
-        """仅对结构性失败重规划，避免为了轻微提醒重复消耗模型调用。"""
-        from datetime import datetime, timedelta
+        """仅对结构性失败重规划，避免为了轻微提醒重复消耗模型调用。
 
-        start = datetime.strptime(request.start_date, "%Y-%m-%d").date()
-        dates_are_valid = all(
-            day.day_index == index
-            and day.date == (start + timedelta(days=index)).isoformat()
-            for index, day in enumerate(plan.days)
-        )
-        attraction_keys = [
-            f"poi:{item.poi_id}" if item.poi_id else f"name:{''.join(item.name.lower().split())}"
-            for day in plan.days for item in day.attractions
-        ]
-        return (
-            plan.is_fallback
-            or len(plan.days) != request.travel_days
-            or not dates_are_valid
-            or any(not day.attractions for day in plan.days)
-            or any(len(day.attractions) < self._minimum_attractions(request.pace) for day in plan.days)
-            or len(attraction_keys) != len(set(attraction_keys))
-        )
-
-    @staticmethod
-    def _minimum_attractions(pace: str) -> int:
-        return 1
+        P4 批2：实现上收 harness（ActVerifier.needs_repair 为单一事实源），
+        本方法保留为 Agent 兼容入口——规划图条件边与既有测试替身继续走这里。
+        """
+        return ActVerifier.needs_repair(plan, request)
 
     def repair_plan(self, request: TripRequest, previous_response: str) -> TripPlan:
         repair_prompt = f"""上一版旅行计划未通过结构校验。请修复后只返回完整JSON，不要解释。

@@ -27,7 +27,7 @@ from ..services.day_pipeline_service import (
     materialize_skeleton,
     parse_skeleton,
 )
-from ..harness import ActVerifier, ContextBuilder
+from ..harness import ActVerifier, ContextBuilder, RecoveryAction, RecoveryPolicy
 
 _context = ContextBuilder()
 from ..services.trip_quality_service import trip_quality_service
@@ -380,8 +380,19 @@ def _planner_query_with_candidates(
         '\n长期偏好参考（仅软偏好，本轮需求与系统硬约束优先）：\n' + memory if memory else '')
 
 
-def generate_plan_node(state: PlanningState, config: RunnableConfig) -> dict:
-    """Planner 大 JSON 生成 + 受限修复循环（对应旧路径 76%~89% 区段）。"""
+# ---------------------------------------------------------------------------
+# 生成段（P4 批2）：骨架 → 物化 →(回退)→ 校验/修复循环 → 候选回填
+# 原 generate_plan_node 的内部管线拆成图节点：每段有独立的失败边界与
+# checkpoint 断点（崩溃重试不重付已完成段的 LLM 调用）。
+# ---------------------------------------------------------------------------
+
+def skeleton_plan_node(state: PlanningState, config: RunnableConfig) -> dict:
+    """骨架段（原 385-446）：汇合核验、每日容量、骨架生成（联网草案直接产出计划）。
+
+    本段没有 DayPipelineError 就地回退——parse/materialize 移到物化段；
+    模型/网络异常照旧上抛由顶层兜底。researched 模式失败即
+    TourismResearchError（fail-closed：绝不切未经核验的整份重生成）。
+    """
     planner = _get_planner()
     callback = _callback_from_config(config)
     request = _as_request(state["request"])
@@ -394,90 +405,148 @@ def generate_plan_node(state: PlanningState, config: RunnableConfig) -> dict:
         planner.report_progress(
             callback, 74, "candidate_alignment", f"将优先安排你确认的 {len(request.candidate_places)} 个攻略候选地点"
         )
-    # 批2 日编排管线优先：容量(确定性) -> 骨架(LLM 只出名称) -> 物化(候选/高德回填)。
-    # 旧模式失败可回退完整 JSON；联网核验模式失败必须明确停止。
-    planner_response = ""
-    trip_plan = None
-    try:
-        planner.report_progress(callback, 75, "capacity", "正在计算每日时间容量")
-        capacities = build_day_capacities(request, context.get("transportation_option"))
-        skeleton_prompt = _context.build_skeleton(
-            request, capacities,
-            context.get("attractions", ""),
-            context.get("hotels", ""),
+    if researched:
+        from ..services.planner_arrangement_service import arrange_researched_plan
+        try:
+            trip_plan, skeleton_raw = arrange_researched_plan(request, context, planner.planner_agent.llm)
+        except Exception as exc:
+            from ..services.planning_repair_service import record_planning_diagnostic
+            details = {"error_type": type(exc).__name__}
+            if hasattr(exc, "errors"):
+                details["validation_errors"] = exc.errors(include_input=False)
+            elif isinstance(exc, (ValueError, KeyError)):
+                details["reason"] = str(exc)[:800]
+            record_planning_diagnostic("initial_planner_rejected", **details)
+            # 失败原因拼进消息：诊断 sink 只在测试与特定流程挂载，
+            # 线上这条路径原来只剩"结构校验失败"，无法判断是哪条约束拦下的。
+            reason = details.get("reason") or str(details.get("validation_errors") or "")[:300]
+            raise TourismResearchError(
+                "Planner 编排结构校验失败，未切换为未经核验的整份重生成"
+                + (f"：{reason}" if reason else ""), details) from None
+        return {
+            "request": request,
+            "plan": trip_plan,
+            "planner_response": skeleton_raw,
+            "skeleton_error": None,
+            "skeleton_data": {},
+        }
+    from ..config import get_settings
+    planner.report_progress(callback, 75, "capacity", "正在计算每日时间容量")
+    skeleton_prompt = _context.build_skeleton(
+        request,
+        build_day_capacities(request, context.get("transportation_option")),
+        context.get("attractions", ""),
+        context.get("hotels", ""),
+    )
+    planner.report_progress(callback, 78, "skeleton_generation", "正在根据时间和偏好编排行程骨架")
+    if get_settings().skeleton_direct_enabled and hasattr(planner.planner_agent, 'llm'):
+        # 生成行程骨架不需要工具，也不需要完整规划智能体的系统提示词。
+        # 通过单次请求参数设置输出上限，避免并发修改共享客户端。
+        # 推理模型会与隐藏思考共用额度，因此保留配置中的最低输出预算。
+        from ..services.planner_arrangement_service import skeleton_invoke_options
+        skeleton_options = dict(
+            max_tokens=max(planner.planner_agent.llm.max_tokens,
+                           min(16384, max(2048, request.travel_days * 450 + 512))),
+            **skeleton_invoke_options(planner.planner_agent.llm),
         )
-        planner.report_progress(callback, 78, "skeleton_generation", "正在根据时间和偏好编排行程骨架")
-        from ..config import get_settings
-        if researched:
-            from ..services.planner_arrangement_service import arrange_researched_plan
-            try:
-                trip_plan, skeleton_raw = arrange_researched_plan(request, context, planner.planner_agent.llm)
-            except Exception as exc:
-                from ..services.planning_repair_service import record_planning_diagnostic
-                details = {"error_type": type(exc).__name__}
-                if hasattr(exc, "errors"):
-                    details["validation_errors"] = exc.errors(include_input=False)
-                elif isinstance(exc, (ValueError, KeyError)):
-                    details["reason"] = str(exc)[:800]
-                record_planning_diagnostic("initial_planner_rejected", **details)
-                # 失败原因拼进消息：诊断 sink 只在测试与特定流程挂载，
-                # 线上这条路径原来只剩"结构校验失败"，无法判断是哪条约束拦下的。
-                reason = details.get("reason") or str(details.get("validation_errors") or "")[:300]
-                raise TourismResearchError(
-                    "Planner 编排结构校验失败，未切换为未经核验的整份重生成"
-                    + (f"：{reason}" if reason else ""), details) from None
-        elif get_settings().skeleton_direct_enabled and hasattr(planner.planner_agent, 'llm'):
-            # 生成行程骨架不需要工具，也不需要完整规划智能体的系统提示词。
-            # 通过单次请求参数设置输出上限，避免并发修改共享客户端。
-            # 推理模型会与隐藏思考共用额度，因此保留配置中的最低输出预算。
-            from ..services.planner_arrangement_service import skeleton_invoke_options
-            skeleton_options = dict(
-                max_tokens=max(planner.planner_agent.llm.max_tokens,
-                               min(16384, max(2048, request.travel_days * 450 + 512))),
-                **skeleton_invoke_options(planner.planner_agent.llm),
-            )
-            skeleton_raw = planner.planner_agent.llm.invoke([
-                {'role': 'system', 'content': '只返回紧凑的行程骨架JSON，不输出推理过程、不调用工具。'},
-                {'role': 'user', 'content': skeleton_prompt},
-            ], **skeleton_options)
-        else:
-            skeleton_raw = planner.run_agent_fresh(planner.planner_agent, skeleton_prompt)
-        # 若后续结构校验仍需修复，至少把原始骨架交给修复器，不能传空字符串。
-        planner_response = skeleton_raw
-        if not researched:
-            skeletons, overall = parse_skeleton(skeleton_raw, capacities)
-            planner.report_progress(callback, 82, "materializing", "正在用地图数据填充景点坐标")
-            trip_plan = materialize_skeleton(request, skeletons, overall)
-        planner.report_progress(callback, 86, "validating", "正在校验计划结构与可执行性")
+        skeleton_raw = planner.planner_agent.llm.invoke([
+            {'role': 'system', 'content': '只返回紧凑的行程骨架JSON，不输出推理过程、不调用工具。'},
+            {'role': 'user', 'content': skeleton_prompt},
+        ], **skeleton_options)
+    else:
+        skeleton_raw = planner.run_agent_fresh(planner.planner_agent, skeleton_prompt)
+    # 若后续结构校验仍需修复，至少把原始骨架交给修复器，不能传空字符串。
+    return {
+        "request": request,
+        "planner_response": skeleton_raw,
+        "skeleton_error": None,
+        "skeleton_data": {"raw": skeleton_raw},
+    }
+
+
+def materialize_plan_node(state: PlanningState, config: RunnableConfig) -> dict:
+    """物化段（原 447-450）：骨架名称 → 地图核对过的实体。
+
+    DayPipelineError（parse/materialize）不再就地回退，写 skeleton_error 旗标
+    由条件边路由到 fallback_plan；researched 模式直通（计划已在骨架段产出）。
+    容量是确定性纯函数，这里现场重建，与单次执行行为等价。
+    """
+    planner = _get_planner()
+    callback = _callback_from_config(config)
+    request = _as_request(state["request"])
+    context = state.get("context", {})
+    if "tourism_candidates" in context:
+        return {}
+    raw = (state.get("skeleton_data") or {}).get("raw") or state.get("planner_response", "")
+    try:
+        capacities = build_day_capacities(request, context.get("transportation_option"))
+        skeletons, overall = parse_skeleton(raw, capacities)
+        planner.report_progress(callback, 82, "materializing", "正在用地图数据填充景点坐标")
+        trip_plan = materialize_skeleton(request, skeletons, overall)
     except DayPipelineError as exc:
-        if researched:
-            raise TourismResearchError("联网草案未通过每日编排校验，请调整需求后重试") from None
         logger.warning(f"日编排管线回退单次生成：{exc}")
         planner.report_progress(callback, 78, "fallback_generation", "骨架需要调整，正在重新生成完整行程")
-        trip_plan = None
+        return {"skeleton_error": str(exc)}
+    return {"plan": trip_plan, "skeleton_error": None}
 
-    if trip_plan is None:
-        planner_query = _planner_query_with_candidates(planner, request, context)
-        planner_response = planner.run_agent_fresh(planner.planner_agent, planner_query)
-        logger.debug(f"行程规划结果: {planner_response[:300]}...")
-        planner.report_progress(callback, 86, "validating", "正在校验计划结构与可执行性")
-        trip_plan = planner.parse_response(planner_response, request)
-    replan_count = 0
+
+def fallback_plan_node(state: PlanningState, config: RunnableConfig) -> dict:
+    """回退段（原 459-464）：旧模式骨架管线失败时的完整 JSON 生成。
+
+    只有旧模式能到这里；researched 模式失败在骨架段就已明确停止。
+    """
+    planner = _get_planner()
+    request = _as_request(state["request"])
+    context = state.get("context", {})
+    planner_query = _planner_query_with_candidates(planner, request, context)
+    planner_response = planner.run_agent_fresh(planner.planner_agent, planner_query)
+    logger.debug(f"行程规划结果: {planner_response[:300]}...")
+    trip_plan = planner.parse_response(planner_response, request)
+    return {"plan": trip_plan, "planner_response": planner_response}
+
+
+def repair_plan_node(state: PlanningState, config: RunnableConfig) -> dict:
+    """循环①修复轮（原 467-479）：受限重规划 + 择优采用，回跳 plan_check 复核。"""
+    planner = _get_planner()
+    callback = _callback_from_config(config)
+    request = _as_request(state["request"])
+    trip_plan = _as_plan(state["plan"])
+    planner_response = state.get("planner_response", "")
+    logger.warning("Validator发现结构性问题，执行一次受限重规划...")
+    planner.report_progress(callback, 89, "repair_generation", "发现结构问题，正在自动修复")
+    repaired_plan = planner.repair_plan(request, planner_response)
+    if (
+        not planner.needs_repair(repaired_plan, request)
+        and planner.plan_score(repaired_plan, request) > planner.plan_score(trip_plan, request)
+    ):
+        trip_plan = repaired_plan
+        trip_plan.planning_iterations = 2
+        trip_plan.warnings.append("初始计划未通过结构校验，系统已自动修复一次。")
+    else:
+        trip_plan.warnings.append("自动修复未产生更好的结果，已保留原计划。")
+    return {"plan": trip_plan, "replan_count": 1, "plan_needs_repair": False}
+
+
+def plan_check_node(state: PlanningState, config: RunnableConfig) -> dict:
+    """校验段（原 451、465-466 判定 + 481-497 收尾）：结构判定与候选回填。
+
+    循环①：判定失败且 RecoveryPolicy 给出预算内 REPAIR 时置旗标交条件边路由
+    repair_plan；第二轮进入（已修或预算用尽）则执行收尾并清旗标——循环必然终止。
+    结构判定实现已上收 harness（ActVerifier.needs_repair），planner.needs_repair
+    保留兼容入口（测试替身覆盖于此，与生产语义一致）。
+    """
+    planner = _get_planner()
+    callback = _callback_from_config(config)
+    request = _as_request(state["request"])
+    context = state.get("context", {})
+    trip_plan = _as_plan(state["plan"])
+    researched = "tourism_candidates" in context
+    planner.report_progress(callback, 86, "validating", "正在校验计划结构与可执行性")
+    replan_count = state.get("replan_count", 0)
     if not researched and planner.needs_repair(trip_plan, request):
-        logger.warning("Validator发现结构性问题，执行一次受限重规划...")
-        planner.report_progress(callback, 89, "repair_generation", "发现结构问题，正在自动修复")
-        repaired_plan = planner.repair_plan(request, planner_response)
-        replan_count = 1
-        if (
-            not planner.needs_repair(repaired_plan, request)
-            and planner.plan_score(repaired_plan, request) > planner.plan_score(trip_plan, request)
-        ):
-            trip_plan = repaired_plan
-            trip_plan.planning_iterations = 2
-            trip_plan.warnings.append("初始计划未通过结构校验，系统已自动修复一次。")
-        else:
-            trip_plan.warnings.append("自动修复未产生更好的结果，已保留原计划。")
-
+        if RecoveryPolicy().decide_repair("plan_structure", replan_count, max_rounds=1) is RecoveryAction.REPAIR:
+            return {"plan_needs_repair": True}
+    # ---- 收尾（循环终态，只执行一次）----
     # 候选对账：回填已核对坐标/poi_id，必去缺失写提示（不强制塞入行程）
     trip_plan.warnings.extend(apply_candidates_to_plan(trip_plan, request))
     if "hotel_candidates" in context:
@@ -490,7 +559,7 @@ def generate_plan_node(state: PlanningState, config: RunnableConfig) -> dict:
     trip_plan.warnings.extend(state.get("warnings", []))
     return {
         "plan": trip_plan,
-        "planner_response": planner_response,
+        "plan_needs_repair": False,
         "replan_count": replan_count,
         "intercity_cost_per_person": context.get("intercity_cost_per_person", 0),
         "transportation_option": context.get("transportation_option"),
@@ -571,7 +640,7 @@ def route_confirm_node(state: PlanningState, config: RunnableConfig) -> dict:
     """多路线选择 interrupt：生成前让用户选行程方向。
 
     仅在请求显式开启（ask_route_options）且有可选差异时暂停；
-    resume 后按选择调整住宿/节奏，再进入 generate_plan。
+    resume 后按选择调整住宿/节奏，再进入生成段（skeleton_plan 起的管线）。
     """
     planner = _get_planner()
     callback = _callback_from_config(config)
@@ -704,15 +773,19 @@ def _as_transportation_option(value: Any):
     return value
 
 
-def finalize_plan_node(state: PlanningState, config: RunnableConfig) -> dict:
-    """质量校验、预算复核与路线优化（对应旧路径 97% 区段）。"""
+# ---------------------------------------------------------------------------
+# 交付段（P4 批2）：路线收尾 →(交付校验 ↔ 局部修复) 循环②→ 交付
+# 原 finalize_plan_node 拆为四节点；联网核验保持"生成后一次 + 交付前一次"
+# 的成对语义（validate_plan 首轮核验 / deliver_plan 末次门禁）。
+# ---------------------------------------------------------------------------
+
+def schedule_finalize_node(state: PlanningState, config: RunnableConfig) -> dict:
+    """路线收尾（原 707-725）：质量服务重建时间轴、预算复核与路线优化。"""
     planner = _get_planner()
     callback = _callback_from_config(config)
     trip_plan = _as_plan(state["plan"])
     request = _as_request(state["request"])
     context = state.get("context", {})
-    request = bind_researched_request(request, context)
-
     planner.report_progress(callback, 93, "optimizing", "正在核对游玩顺序与参考耗时、路线和预算")
     trip_plan = ActVerifier(trip_quality_service).finalize_plan(
         trip_plan,
@@ -723,24 +796,72 @@ def finalize_plan_node(state: PlanningState, config: RunnableConfig) -> dict:
         bind_meals=False,
         preserve_arrangement="tourism_candidates" in context,
     )
+    return {"plan": trip_plan}
+
+
+def validate_plan_node(state: PlanningState, config: RunnableConfig) -> dict:
+    """交付校验段（原 726-736）：联网核验、一次性补位、反馈判定。
+
+    修复与否由 RecoveryPolicy.decide_repair("plan_delivery") 决定，节点只落旗标；
+    enforce 与补位仅首轮执行（末次门禁在 deliver_plan，成对语义与现网一致）。
+    """
+    planner = _get_planner()
+    callback = _callback_from_config(config)
+    context = dict(state.get("context", {}))
+    trip_plan = _as_plan(state["plan"])
+    request = _as_request(state["request"])
+    issues: list[str] = []
+    updates: dict[str, Any] = {}
     if "tourism_candidates" in context:
-        enforce_researched_plan(trip_plan, context["tourism_candidates"],
-                                allow_empty_dates={d.date for d in trip_plan.days if not d.attractions})
-        from ..services.planning_supplement_service import supplement_candidates_once
-        request = supplement_candidates_once(trip_plan, request)
-        # 扩充的是系统候选池，最终校验必须使用同一池，不能把合法新增误判为越界。
-        context = dict(context, tourism_candidates=[c.model_dump(mode="json") for c in request.candidate_places])
-        from ..services.planning_repair_service import repair_planning_once
+        # enforce 成对语义：本节点首轮一次 + deliver_plan 末次门禁一次。
+        # 修复回跳的第二轮不再重复核验（末次门禁覆盖修复结果）。
+        if state.get("repair_rounds", 0) == 0:
+            enforce_researched_plan(trip_plan, context["tourism_candidates"],
+                                    allow_empty_dates={d.date for d in trip_plan.days if not d.attractions})
+            from ..services.planning_supplement_service import supplement_candidates_once
+            request = supplement_candidates_once(trip_plan, request)
+            # 扩充的是系统候选池，最终校验必须使用同一池，不能把合法新增误判为越界。
+            context = dict(context, tourism_candidates=[c.model_dump(mode="json") for c in request.candidate_places])
+            updates.update({"request": request, "context": context})
+        updates["plan"] = trip_plan
         from ..services.planning_feedback_service import build_planning_feedback
         review = build_planning_feedback(trip_plan, request)
         if review.conflicts or any(w.type == "underfilled_day" for w in review.soft_warnings):
-            planner.report_progress(callback, 94, "local_repair", "正在检查排程冲突与偏空日期的备用候选")
-        trip_plan, _, repaired = repair_planning_once(
-            trip_plan, request, _get_repair_llm(),
-            intercity_cost=state.get("intercity_cost_per_person", 0),
-        )
-        if repaired:
-            trip_plan.planning_iterations = 2
+            issues.append("conflicts_or_underfilled")
+    # 只有决策为 REPAIR 才落路由旗标；预算用尽时清空 issues——
+    # route_after_validate 只看旗标，若超限仍写 issues 会造成 repair_round 死循环。
+    if issues and RecoveryPolicy().decide_repair(
+            "plan_delivery", state.get("repair_rounds", 0),
+            max_rounds=state.get("max_repairs", 1)) is RecoveryAction.REPAIR:
+        planner.report_progress(callback, 94, "local_repair", "正在检查排程冲突与偏空日期的备用候选")
+        updates["plan_issues"] = issues
+        return updates
+    updates["plan_issues"] = []
+    return updates
+
+
+def repair_round_node(state: PlanningState, config: RunnableConfig) -> dict:
+    """循环②局部修复轮（原 738-743）：只动 editable 天、补备用候选，每轮到顶一次模型调用。"""
+    trip_plan = _as_plan(state["plan"])
+    request = _as_request(state["request"])
+    from ..services.planning_repair_service import repair_planning_once
+    trip_plan, _, repaired = repair_planning_once(
+        trip_plan, request, _get_repair_llm(),
+        intercity_cost=state.get("intercity_cost_per_person", 0),
+    )
+    if repaired:
+        trip_plan.planning_iterations = 2
+    return {"plan": trip_plan, "repair_rounds": state.get("repair_rounds", 0) + 1}
+
+
+def deliver_plan_node(state: PlanningState, config: RunnableConfig) -> dict:
+    """交付段（原 744-771）：末次联网门禁、空天说明、贴士与反馈合并，产出 result 契约键。"""
+    planner = _get_planner()
+    callback = _callback_from_config(config)
+    trip_plan = _as_plan(state["plan"])
+    request = _as_request(state["request"])
+    context = dict(state.get("context", {}))
+    if "tourism_candidates" in context:
         still_empty = [d for d in trip_plan.days if not d.attractions]
         if still_empty:
             # 补位与补搜都试过了：交付出带空天的行程并说清楚，不再整单失败。
@@ -749,7 +870,7 @@ def finalize_plan_node(state: PlanningState, config: RunnableConfig) -> dict:
                 + " 天未能补到可核验地点，已留空；可换个说法或导入一篇攻略再试。")
         enforce_researched_plan(trip_plan, context["tourism_candidates"],
                                 allow_empty_dates={d.date for d in trip_plan.days if not d.attractions})
-    # 总体建议：收尾时基于完整行程（含预算/天气/交通约束）重写为多条实用贴士；
+    # 总体建议：基于完整行程（含预算/天气/交通约束）重写为多条实用贴士；
     # 失败保留骨架阶段的两三句话原文，绝不影响主流程出结果
     planner.report_progress(callback, 96, "tips", "正在根据完整行程整理出行建议")
     try:
@@ -758,6 +879,14 @@ def finalize_plan_node(state: PlanningState, config: RunnableConfig) -> dict:
         )
     except Exception:
         pass
+    # 校验统一门面接活：交付前结构核对进诊断事件（不参与路由，避免双重判定漂移）
+    try:
+        structural = ActVerifier(trip_quality_service).validate_plan(trip_plan, request)
+    except Exception:
+        structural = []
+    from ..infrastructure.task_trace import emit
+    emit("harness", "validate_plan", "completed",
+         reason=f"structural_issues={len(structural or [])}")
     if trip_plan.is_fallback:
         planner.report_progress(
             callback, 97, "degraded", "生成结果不完整，已切换为参考计划并标注原因"
@@ -775,37 +904,80 @@ def finalize_plan_node(state: PlanningState, config: RunnableConfig) -> dict:
 # 图构建
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# 条件边路由（P4 批2）：判定由节点落旗标，路由只读旗标——
+# 策略语义（修不修、何时停）在 harness.RecoveryPolicy，图只翻译为边。
+# ---------------------------------------------------------------------------
+
+def route_after_materialize(state: PlanningState) -> str:
+    """骨架管线失败 → fallback_plan；否则进入校验。"""
+    return "fallback_plan" if state.get("skeleton_error") else "plan_check"
+
+
+def route_after_plan_check(state: PlanningState) -> str:
+    """循环①：结构判定失败且预算内（plan_check 已问过 RecoveryPolicy）→ repair_plan。"""
+    return "repair_plan" if state.get("plan_needs_repair") else "ready"
+
+
+def route_after_validate(state: PlanningState) -> str:
+    """循环②：交付校验有硬冲突/密度不足且轮次可用（validate 已问过 RecoveryPolicy）→ repair_round。"""
+    return "repair_round" if "conflicts_or_underfilled" in (state.get("plan_issues") or []) else "ready"
+
+
 def build_planning_graph(checkpointer: Any = None):
-    """编译规划图。带 checkpointer 时插入 budget_confirm interrupt 节点
-    （interrupt 依赖 checkpointer 持久化断点，无 checkpointer 保持旧行为）。"""
+    """编译规划图（P4 批2：生成/交付双段拆解，受限修复显式为条件边循环）。
+
+    带 checkpointer 时插入 route_confirm / budget_confirm 两个 interrupt 节点
+    （interrupt 依赖 checkpointer 持久化断点）；无 checkpointer 不插确认节点，
+    其余拓扑同构。循环① plan_check↔repair_plan（≤1 轮）、
+    循环② validate_plan↔repair_round（≤max_repairs 轮，默认 1，与现网等价），
+    轮次上限由 harness.RecoveryPolicy 判定，回边必然使旗标终态收敛。
+    """
     builder = StateGraph(PlanningState)
     builder.add_node("poi_research", poi_research_node)
     builder.add_node("weather_research", weather_research_node)
     builder.add_node("hotel_research", hotel_research_node)
     builder.add_node("intercity_research", intercity_research_node)
-    builder.add_node("generate_plan", generate_plan_node)
-    builder.add_node("finalize_plan", finalize_plan_node)
+    builder.add_node("skeleton_plan", skeleton_plan_node)
+    builder.add_node("materialize_plan", materialize_plan_node)
+    builder.add_node("fallback_plan", fallback_plan_node)
+    builder.add_node("plan_check", plan_check_node)
+    builder.add_node("repair_plan", repair_plan_node)
+    builder.add_node("schedule_finalize", schedule_finalize_node)
+    builder.add_node("validate_plan", validate_plan_node)
+    builder.add_node("repair_round", repair_round_node)
+    builder.add_node("deliver_plan", deliver_plan_node)
 
     # research 并行扇出：四个节点同一超步并发执行，reducer 合并各自 context key
     research_nodes = ("poi_research", "weather_research", "hotel_research", "intercity_research")
     if checkpointer is not None:
         # 带 Checkpointer：先多路线选择 interrupt，再生成，再预算确认 interrupt
         builder.add_node("route_confirm", route_confirm_node)
+        builder.add_node("budget_confirm", budget_confirm_node)
         for node in research_nodes:
             builder.add_edge(START, node)
             builder.add_edge(node, "route_confirm")
-        builder.add_edge("route_confirm", "generate_plan")
-        builder.add_node("budget_confirm", budget_confirm_node)
-        builder.add_edge("generate_plan", "budget_confirm")
-        builder.add_edge("budget_confirm", "finalize_plan")
+        builder.add_edge("route_confirm", "skeleton_plan")
+        ready_target = "budget_confirm"
+        builder.add_edge("budget_confirm", "schedule_finalize")
     else:
-        # 无 Checkpointer（内存模式）：interrupt 不可用，保持旧行为
+        # 无 Checkpointer（内存模式）：interrupt 不可用，校验后直接收尾
         for node in research_nodes:
             builder.add_edge(START, node)
-            builder.add_edge(node, "generate_plan")
-        # TODO(P4 批2): validate/repair 拆成条件边循环；日编排管线拆解。
-        builder.add_edge("generate_plan", "finalize_plan")
-    builder.add_edge("finalize_plan", END)
+            builder.add_edge(node, "skeleton_plan")
+        ready_target = "schedule_finalize"
+    builder.add_edge("skeleton_plan", "materialize_plan")
+    builder.add_conditional_edges("materialize_plan", route_after_materialize,
+                                  {"fallback_plan": "fallback_plan", "plan_check": "plan_check"})
+    builder.add_edge("fallback_plan", "plan_check")
+    builder.add_conditional_edges("plan_check", route_after_plan_check,
+                                  {"repair_plan": "repair_plan", "ready": ready_target})
+    builder.add_edge("repair_plan", "plan_check")
+    builder.add_edge("schedule_finalize", "validate_plan")
+    builder.add_conditional_edges("validate_plan", route_after_validate,
+                                  {"repair_round": "repair_round", "ready": "deliver_plan"})
+    builder.add_edge("repair_round", "validate_plan")
+    builder.add_edge("deliver_plan", END)
     return builder.compile(checkpointer=checkpointer) if checkpointer else builder.compile()
 
 
@@ -894,6 +1066,8 @@ def run_planning_graph(
                 job_id=job_id,
                 request=request,
                 warnings=[],
+                # P4 批2：交付段循环②的修复轮上限（与现网"至多修一次"等价）
+                max_repairs=1,
             )
         # 同步 invoke（勿改回 ainvoke）：langgraph-checkpoint-redis 0.2.1 的
         # RedisSaver 只实现了同步方法，aget_tuple 走基类默认直接抛

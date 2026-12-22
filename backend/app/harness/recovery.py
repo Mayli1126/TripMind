@@ -67,6 +67,21 @@ class RecoveryPolicy:
             RecoveryStep(RecoveryAction.DEGRADE, "联网/上游数据不可用，改用缓存或模板"),
             RecoveryStep(RecoveryAction.ABORT, "降级也不可用"),
         ),
+        # P4 批2（生成段条件边循环①）：结构判定失败先修一轮；
+        # 预算用尽不追加修复——按现网语义"带着当前结果继续走收尾"，
+        # 属静默放行（user_visible=False 区分于交付段的降级警告）。
+        "plan_structure": (
+            RecoveryStep(RecoveryAction.REPAIR, "needs_repair 结构判定失败且修复预算可用"),
+            RecoveryStep(RecoveryAction.DEGRADE, "预算用尽：不再修，带当前结果进入收尾", user_visible=False),
+        ),
+        # P4 批2（交付段条件边循环②）：核验反馈有硬冲突/密度不足先修；
+        # 超限后带警告交付（与"空天仍交付"的现网语义一致）。
+        # 注：researched 模式下"编造/越池"类失败不走本链——enforce_researched_plan
+        # 直接抛 TourismResearchError（ABORT 语义），那是异常通道而非路由决策。
+        "plan_delivery": (
+            RecoveryStep(RecoveryAction.REPAIR, "交付校验发现硬冲突/空天且修复轮次可用"),
+            RecoveryStep(RecoveryAction.DEGRADE, "轮次用尽：带警告交付（空天保留说明）"),
+        ),
     }
 
     def chain_for(self, failure_kind: str) -> tuple[RecoveryStep, ...]:
@@ -75,6 +90,25 @@ class RecoveryPolicy:
 
     def first_action(self, failure_kind: str) -> RecoveryStep:
         return self.chain_for(failure_kind)[0]
+
+    def decide_repair(self, failure_kind: str, attempts: int,
+                      *, max_rounds: int = 1) -> RecoveryAction:
+        """条件边循环的恢复决策：预算内→REPAIR；用尽→按链取下一动作。
+
+        图的条件边只调用本方法并把返回的动作映射为路由，不在节点内
+        散落"修不修、何时停"的策略判断——策略归 harness，图只做编排。
+        链首不是 REPAIR（如上游降级类）时直接返回链首动作，不受轮次影响。
+        """
+        chain = self.chain_for(failure_kind)
+        if not chain:
+            return RecoveryAction.ABORT
+        head = chain[0]
+        if head.action != RecoveryAction.REPAIR:
+            return head.action
+        if attempts < max_rounds:
+            return RecoveryAction.REPAIR
+        # 预算用尽：走链上的后续动作（DEGRADE/ABORT），链里只登记了 REPAIR 时兜底 ABORT。
+        return chain[1].action if len(chain) > 1 else RecoveryAction.ABORT
 
     def dispatch(self, failure_kind: str,
                  executors: dict[RecoveryAction, Callable[[], Any]],

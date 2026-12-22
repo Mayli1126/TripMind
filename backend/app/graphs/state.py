@@ -54,10 +54,23 @@ class PlanningState(_PlanningBase, total=False):
 
     planner_response: str
     replan_count: int
-    max_repairs: int
+    max_repairs: int        # 交付段循环②的修复轮上限（run_planning_graph 建初值，默认 1）
 
     # 预算降级循环：budget_confirm 节点已执行的降级重生成次数
     budget_downgrade_attempts: int
+
+    # ---- P4 批2：生成/交付两段条件边循环的中转状态 ----
+    # skeleton_plan 失败原因（旧模式走 fallback_plan，researched 走 tourism_error）
+    skeleton_error: Optional[str]
+    # 骨架阶段的纯 JSON 中转（capacities/skeletons/overall，均为 model_dump 产物；
+    # 刻意不存 pydantic 对象——RedisSaver 的 lc 包装陷阱只出现在业务模型跨节点往返时）
+    skeleton_data: dict
+    # plan_check 算出的结构判定旗标（循环①条件边读取，避免边函数重复判定）
+    plan_needs_repair: bool
+    # 交付段循环②：已执行的 repair_round 轮次与最近一轮校验发现
+    # （plan_issues 用覆盖语义：修复后重校验应能清空，accumulate 会造成假阳性循环）
+    repair_rounds: int
+    plan_issues: list
 
 
 class RevisionState(_PlanningBase, total=False):
