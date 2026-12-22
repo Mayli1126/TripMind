@@ -27,6 +27,8 @@ python -m app.services.mcp_setup doctor  # 检查地图工具环境
 python -m app.services.mcp_setup prepare # 首次准备地图 MCP 工具（离线预热）
 python -m app.services.auth_service create-admin --username admin   # 首次运行，密码交互输入
 python run.py                            # 默认 http://127.0.0.1:8000
+# 等价的直接启动方式（run.py 就是它的薄壳，host/port 读 .env）：
+uvicorn app.api.main:app --reload --port 8000
 ```
 
 前端：
