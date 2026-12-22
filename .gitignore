@@ -110,3 +110,6 @@ backend/scripts/
 backend/ARCHITECTURE.md
 backend/DEPLOYMENT.md
 frontend/scripts/
+
+# 项目技术全景（内部面试/交接文档，不随仓库公开）
+TripMind-项目技术全景.md
