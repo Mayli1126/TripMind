@@ -23,6 +23,17 @@ from .mcp_runtime import amap_runtime
 logger = get_logger(__name__)
 
 
+def _describe_exception(exc: BaseException, depth: int = 0) -> str:
+    """把 ExceptionGroup 的内层异常展开成一行，保留内层消息，便于定位预热失败原因。"""
+    message = str(exc).strip().replace("\n", " ")[:160]
+    label = f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+    children = getattr(exc, "exceptions", None) or ()
+    if children and depth < 3:
+        inner = ", ".join(_describe_exception(child, depth + 1) for child in children[:3])
+        return f"{label}[{inner}]"
+    return label
+
+
 class MCPToolExecutionError(ValueError):
     """工具已返回业务错误；不按会话断开自动重试，也不暴露上游正文。"""
 
@@ -144,7 +155,8 @@ class _StdioSession:
                             pending.set_result("\n".join(parts))
                         pending = None
         except BaseException as exc:
-            error = RuntimeError(f"地图工具会话未就绪或已中断（{type(exc).__name__}）")
+            detail = _describe_exception(exc)
+            error = RuntimeError(f"地图工具会话未就绪或已中断（{detail[:900]}）")
             if not self._ready.done():
                 self._ready.set_exception(error)
             if pending is not None and not pending.done():
