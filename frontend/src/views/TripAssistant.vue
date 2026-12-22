@@ -21,10 +21,11 @@
             <small>{{ item.role === 'user' ? '你' : '✦ TripMind' }}</small><p>{{ item.content }}</p>
             <template v-if="item.result">
               <details v-if="item.result.evidence.length"><summary>查看计划依据 · v{{ item.result.base_version }}</summary><div v-for="entry in item.result.evidence" :key="entry.path" class="evidence"><code>{{ entry.path }}</code><span>{{ entry.value }}</span></div></details>
+              <details v-if="item.result.tool_evidence?.some(entry => entry.ok)"><summary>查看本轮工具依据</summary><div v-for="(entry, i) in item.result.tool_evidence?.filter(entry => entry.ok)" :key="i" class="evidence"><code>{{ entry.tool }}</code><span>{{ toolSummary(entry.arguments) }}</span></div></details>
               <p v-for="note in item.result.uncertainties" :key="note" class="uncertainty">ⓘ {{ note }}</p>
               <div v-if="item.result.can_apply && item.result.proposed_instruction" class="proposal">
-                <small>修改草稿 · 尚未执行</small><p>{{ item.result.proposed_instruction }}</p>
-                <button :disabled="busy || !!pending || item.result.base_version !== trip.current_version" @click="revise(item.result)">按此建议生成修改</button>
+                <small>修改请求 · 尚未执行</small><p>{{ item.result.proposed_instruction }}</p>
+                <button :disabled="busy || !!pending || item.result.base_version !== trip.current_version" @click="revise(item.result)">生成修改预览</button>
               </div>
             </template>
           </article>
@@ -81,6 +82,11 @@ const conversationSummary = ref<SummaryData | null>(null)
 const latestJob=ref<PlanningJobResponse|null>(null)
 const scroll = async () => { await nextTick(); thread.value?.scrollTo({ top: thread.value.scrollHeight, behavior: 'smooth' }) }
 function fail(cause: any) { error.value = cause.response?.data?.detail || cause.message || '请求失败，原计划未发生变化'; conflict.value = cause.response?.status === 409 }
+function toolSummary(arguments_: Record<string, unknown>) {
+  const keys = ['city', 'near', 'keywords', 'origin', 'destination', 'mode', 'poi_id']
+  const parts = keys.map(key => arguments_[key]).filter((value): value is string => typeof value === 'string' && value.trim() !== '')
+  return parts.length ? parts.join(' · ') : '已查询'
+}
 async function load() {
   const current = ++generation
   hydrated.value = false

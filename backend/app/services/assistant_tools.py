@@ -1,14 +1,16 @@
-"""行程问答只读工具：weather_query（高德天气）与 web_research（联网模型薄包装）。
+"""行程问答只读工具：高德天气/地点/路线，以及 web_research（联网模型薄包装）。
 
 适配 SimpleAgent 的 MCPToolAdapter 鸭子类型（expanded_tools / call_expanded），
 供行程问答 Agent 挂载。纪律：
 
-- 两个工具均为只读（read_only=True），SimpleAgent 的只读白名单直接接纳；
+- 所有工具均为只读（read_only=True），SimpleAgent 的只读白名单直接接纳；
+- 地点与路线工具直接复用 amap_service，和规划阶段共用同一套数据与缓存；
 - web_research 是带联网能力模型的薄包装：检索、交叉、汇总在模型内部完成，
   本层只做结构化解析、来源校验、缓存与每日限额；
-- 来源 URL 与查询日期只落工具结果（诊断层），用户文案里不出现来源字样；
+- 来源 URL 只落工具结果（诊断层）；用户文案不粘贴 URL，工具成功时可说明
+  数据来源与截至日期；
 - facts 定位为参考信息层，永不直接改变硬排程；
-- 查不到就如实返回空 facts，绝不编造。
+- 查不到就明确失败，绝不编造。
 """
 from __future__ import annotations
 
@@ -102,6 +104,156 @@ def _execute_weather(_name: str, arguments: dict[str, Any]) -> str:
     if not city:
         return json.dumps({"ok": False, "error": "缺少 city 参数"}, ensure_ascii=False)
     return _weather_query(city)
+
+
+# ---------------------------------------------------------------------------
+# 地点/路线：复用 amap_service 的只读方法，不新增数据通道
+# ---------------------------------------------------------------------------
+
+_POI_SEARCH_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "keywords": {"type": "string", "description": "地点关键词，如景点名、餐厅类型"},
+        "city": {"type": "string", "description": "城市名"},
+    },
+    "required": ["keywords", "city"],
+    "additionalProperties": False,
+}
+
+_POI_DETAIL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "poi_id": {"type": "string", "description": "高德 POI id，必须来自 poi_search 结果或计划快照"},
+    },
+    "required": ["poi_id"],
+    "additionalProperties": False,
+}
+
+_AROUND_SEARCH_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "near": {"type": "string", "description": "中心地点名称或地址"},
+        "city": {"type": "string", "description": "城市名"},
+        "keywords": {"type": "string", "description": "想找什么，如美食、咖啡、景点；默认美食"},
+        "radius": {"type": "integer", "minimum": 100, "maximum": 50000,
+                   "description": "搜索半径（米），默认 2000"},
+    },
+    "required": ["near", "city"],
+    "additionalProperties": False,
+}
+
+_ROUTE_PLAN_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "origin": {"type": "string", "description": "起点名称或地址"},
+        "destination": {"type": "string", "description": "终点名称或地址"},
+        "city": {"type": "string", "description": "所在城市；公交路线需要"},
+        "mode": {"type": "string", "enum": ["walking", "driving", "transit"],
+                 "description": "交通方式，默认 walking"},
+    },
+    "required": ["origin", "destination"],
+    "additionalProperties": False,
+}
+
+
+def _poi_payload(poi: Any) -> dict[str, Any]:
+    location = getattr(poi, "location", None)
+    return {
+        "id": poi.id,
+        "name": poi.name,
+        "type": poi.type,
+        "type_code": poi.type_code,
+        "address": poi.address,
+        "city": poi.city_name,
+        "tel": poi.tel,
+        "location": ({"longitude": location.longitude, "latitude": location.latitude}
+                     if location is not None else None),
+        "amap_average_cost": poi.amap_average_cost,
+    }
+
+
+def _execute_poi_search(_name: str, arguments: dict[str, Any]) -> str:
+    keywords = str(arguments.get("keywords") or "").strip()
+    city = str(arguments.get("city") or "").strip()
+    if not keywords or not city:
+        raise ToolUnavailable("poi_search 需要 keywords 和 city")
+    from .amap_service import get_amap_service
+    pois = get_amap_service().search_poi(keywords, city)
+    if not pois:
+        raise ToolUnavailable("没有找到相关地点，请换一个更具体的名称")
+    return json.dumps({"ok": True, "source": "amap", "city": city, "keywords": keywords,
+                       "pois": [_poi_payload(poi) for poi in pois[:6]]}, ensure_ascii=False)
+
+
+def _execute_poi_detail(_name: str, arguments: dict[str, Any]) -> str:
+    poi_id = str(arguments.get("poi_id") or "").strip()
+    if not poi_id:
+        raise ToolUnavailable("poi_detail 需要 poi_id")
+    from .amap_service import get_amap_service
+    detail = get_amap_service().get_poi_detail(poi_id)
+    if not detail:
+        raise ToolUnavailable("未找到该地点详情；请先用 poi_search 获取有效 id")
+    return json.dumps({"ok": True, "source": "amap", "poi_id": poi_id, "detail": detail},
+                      ensure_ascii=False, default=str)
+
+
+def _execute_around_search(_name: str, arguments: dict[str, Any]) -> str:
+    near = str(arguments.get("near") or "").strip()
+    city = str(arguments.get("city") or "").strip()
+    keywords = str(arguments.get("keywords") or "美食").strip() or "美食"
+    radius = int(arguments.get("radius") or 2000)
+    if not near or not city:
+        raise ToolUnavailable("around_search 需要 near 和 city")
+    from .amap_service import get_amap_service
+    service = get_amap_service()
+    location = service.geocode(near, city)
+    if location is None:
+        matches = service.search_poi(near, city)
+        location = matches[0].location if matches else None
+    if location is None:
+        raise ToolUnavailable("无法定位附近参考地点，请换一个更明确的中心地点")
+    pois = service.search_restaurants(keywords, city, location, radius)
+    if not pois:
+        raise ToolUnavailable("附近没有搜到相关地点")
+    return json.dumps({
+        "ok": True, "source": "amap", "near": near, "city": city, "keywords": keywords,
+        "radius": radius,
+        "center": {"longitude": location.longitude, "latitude": location.latitude},
+        "pois": [_poi_payload(poi) for poi in pois[:8]],
+    }, ensure_ascii=False)
+
+
+def _execute_route_plan(_name: str, arguments: dict[str, Any]) -> str:
+    origin = str(arguments.get("origin") or "").strip()
+    destination = str(arguments.get("destination") or "").strip()
+    mode = str(arguments.get("mode") or "walking").strip()
+    city = str(arguments.get("city") or "").strip() or None
+    if not origin or not destination:
+        raise ToolUnavailable("route_plan 需要 origin 和 destination")
+    if mode not in ("walking", "driving", "transit"):
+        raise ToolUnavailable("mode 只能是 walking、driving 或 transit")
+    if mode == "transit" and not city:
+        raise ToolUnavailable("公交路线查询需要 city")
+    from .amap_service import get_amap_service
+    info = get_amap_service().plan_route(
+        origin, destination, origin_city=city, destination_city=city, route_type=mode)
+    seconds = int(float(info.get("duration") or 0))
+    return json.dumps({
+        "ok": True, "source": "amap", "origin": origin, "destination": destination,
+        "city": city, "mode": mode, "distance_m": info.get("distance", 0),
+        "duration_seconds": seconds, "duration_minutes": round(seconds / 60),
+        "description": info.get("description", ""),
+    }, ensure_ascii=False)
+
+
+def _execute_places(name: str, arguments: dict[str, Any]) -> str:
+    if name == "poi_search":
+        return _execute_poi_search(name, arguments)
+    if name == "poi_detail":
+        return _execute_poi_detail(name, arguments)
+    if name == "around_search":
+        return _execute_around_search(name, arguments)
+    raise ToolUnavailable(f"未知地点工具：{name}")
 
 
 # ---------------------------------------------------------------------------
@@ -279,11 +431,35 @@ def assistant_tool_adapters() -> list[LocalToolAdapter]:
     settings = get_settings()
     if bool(getattr(settings, "amap_api_key", "").strip()):
         adapters.append(LocalToolAdapter(
-            name="tripmind_local",
-            description="TripMind 本地只读查询",
+            name="tripmind_weather",
+            description="TripMind 高德天气查询",
             tools=[{"name": "weather_query", "description": "查询中国城市实时与未来几天天气预报",
                     "schema": _WEATHER_SCHEMA, "read_only": True}],
             executor=_execute_weather,
+        ))
+        adapters.append(LocalToolAdapter(
+            name="tripmind_places",
+            description="TripMind 高德地点查询",
+            tools=[
+                {"name": "poi_search",
+                 "description": "按关键词搜索城市内的景点、餐厅等地点，返回 id、名称、类型、地址、坐标、电话",
+                 "schema": _POI_SEARCH_SCHEMA, "read_only": True},
+                {"name": "poi_detail",
+                 "description": "按高德 POI id 查询地点详情（地址、电话、营业信息等，返回中有什么就用什么）",
+                 "schema": _POI_DETAIL_SCHEMA, "read_only": True},
+                {"name": "around_search",
+                 "description": "以某个地点为中心搜索附近地点（美食、咖啡等），返回 id、名称、类型、地址、坐标",
+                 "schema": _AROUND_SEARCH_SCHEMA, "read_only": True},
+            ],
+            executor=_execute_places,
+        ))
+        adapters.append(LocalToolAdapter(
+            name="tripmind_route",
+            description="TripMind 高德路线查询",
+            tools=[{"name": "route_plan",
+                    "description": "查询两点之间的步行/驾车/公交路线，返回距离与预计耗时",
+                    "schema": _ROUTE_PLAN_SCHEMA, "read_only": True}],
+            executor=_execute_route_plan,
         ))
     if (os.getenv("LLM_WEBSEARCH_MODEL") or "").strip():
         adapters.append(LocalToolAdapter(

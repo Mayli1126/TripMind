@@ -1,6 +1,7 @@
 """规划功能就绪与 HTTP 进程存活是两个独立状态。"""
 
 import os
+import sys
 import time
 from importlib import metadata
 from threading import Lock
@@ -24,12 +25,18 @@ def warmup_planning_runtime():
     started = time.monotonic()
     _state.update(phase="preparing", error="")
     try:
+        from ..infrastructure.mcp_runtime import amap_runtime
+        _, runtime_env = amap_runtime(allow_install=False)
+        cache = runtime_env.get("UV_CACHE_DIR") or str(
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), "uv", "cache"))
+        logger.info(f"地图工具启动环境：python={sys.executable}，UV_CACHE_DIR={cache}")
         get_amap_manager().warmup()
         _state.update(phase="ready", error="")
     except Exception as exc:
         _state.update(phase="failed", error="地图工具尚未就绪，请在同一运行环境执行 python -m app.services.mcp_setup prepare 后重新预热。")
         logger.error(_state["error"])
         logger.error(f"地图预热失败类型：{type(exc).__name__}（详细安装/启动日志见上方子进程输出）")
+        logger.error(f"地图预热失败详情：{str(exc)[:800]}")
         raise
     finally:
         _state["duration_ms"] = round((time.monotonic() - started) * 1000)

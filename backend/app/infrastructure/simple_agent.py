@@ -63,6 +63,8 @@ class SimpleAgent:
         self.require_tool = require_tool
         self.tools: list[ToolProvider] = []
         self._history: list[dict[str, Any]] = []
+        # 本轮 run() 实际执行过的工具调用（含失败），供上层做回答依据/审计。
+        self.last_tool_runs: list[dict[str, Any]] = []
 
     def add_tool(self, tool: ToolProvider, auto_expand: bool = True) -> None:
         # 保留原调用方的 auto_expand 参数；当前执行器始终使用展开后的具体工具。
@@ -216,6 +218,7 @@ class SimpleAgent:
             budget: BudgetController | None = None, **kwargs: Any) -> str:
         if not isinstance(max_tool_iterations, int) or not 1 <= max_tool_iterations <= 8:
             raise ValueError("工具调用轮数必须在 1 到 8 之间")
+        self.last_tool_runs = []
         # 预算统一由 BudgetController 记账：未注入时按本轮参数建一份等价策略，
         # 行为与原实现（轮数上限 + MAX_CALLS）完全一致。
         budget = budget or BudgetController(BudgetPolicy(
@@ -295,6 +298,18 @@ class SimpleAgent:
                 successes += int(ok)
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": content})
                 tool_name = call["function"]["name"]
+                try:
+                    arguments = json.loads(call["function"].get("arguments") or "{}")
+                except (TypeError, ValueError):
+                    arguments = {}
+                if not isinstance(arguments, dict):
+                    arguments = {}
+                self.last_tool_runs.append({
+                    "tool": tool_name,
+                    "arguments": arguments,
+                    "ok": ok,
+                    "result": content[:2000],
+                })
                 budget.charge(ToolCallRecord(tool=tool_name, ok=ok,
                                              error_kind=None if ok else "tool_failed"))
                 fail_streak[tool_name] = 0 if ok else fail_streak.get(tool_name, 0) + 1

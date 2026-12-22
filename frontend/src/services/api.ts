@@ -454,6 +454,7 @@ export interface TripAssistantAnswer {
   conversation_summary?: import('./conversations').ConversationSummary | null
   answer: string
   evidence: { path: string; value: string }[]
+  tool_evidence?: { tool: string; arguments: Record<string, unknown>; ok: boolean; result: string }[]
   uncertainties: string[]
   proposed_instruction: string | null
   can_apply: boolean
