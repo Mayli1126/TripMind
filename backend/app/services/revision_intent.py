@@ -147,7 +147,8 @@ def order_postconditions(before, after, patch):
                 source = next(ids for ids in expected if op.target_stable_id in ids)
                 source.remove(op.target_stable_id)
                 target = expected[op.day_index]
-                target.insert(min(op.position if op.position is not None else len(target), len(target)), op.target_stable_id)
+                # 与 patch_service 应用层同一契约：position 为"第几站"（1 基）
+                target.insert(min(max(op.position - 1, 0) if op.position is not None else len(target), len(target)), op.target_stable_id)
             else:
                 expected[op.day_index] = list(op.ordered_stable_ids)
         actual = [[a.stable_id for a in day.attractions] for day in after.days]

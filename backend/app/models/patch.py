@@ -42,7 +42,10 @@ class PatchOperation(BaseModel):
     op: PatchOperationType
     target_stable_id: Optional[str] = Field(default=None, description="被操作的活动 stable_id")
     day_index: Optional[int] = Field(default=None, ge=0, description="目标日（从 0 开始）")
-    position: Optional[int] = Field(default=None, ge=0, description="目标日内插入位置")
+    # 对外统一"第几站"口径（从 1 开始，贴近用户说法、降低模型 0/1 基换算错误）；
+    # 应用层统一转 0 基索引，传 0 宽容视为 1。曾有事故：prompt 未说明语义，
+    # 模型按"第二站"传 2、应用按 0 基插入原位 → 移动被判"无变化"整单拒绝。
+    position: Optional[int] = Field(default=None, ge=0, description="目标日内第几站（从 1 开始）")
     ordered_stable_ids: Optional[list[str]] = Field(default=None, description="reorder_day 时的完整顺序")
     replacement_name: Optional[str] = Field(default=None, description="add/replace 时的地点名称")
     replacement_candidate_id: Optional[str] = Field(default=None, description="add/replace 时引用候选池")

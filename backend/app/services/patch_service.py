@@ -150,7 +150,8 @@ def _apply_single(
             return fail("DAILY_OVERLOAD", f"移动目标日无效（day_index={op.day_index}）")
         src_day.attractions.remove(attraction)
         dest = plan.days[op.day_index]
-        pos = min(op.position if op.position is not None else len(dest.attractions), len(dest.attractions))
+        # position 契约为"第几站"（1 基），转 0 基插入索引；0/缺失分别视为首位/末尾
+        pos = min(max(op.position - 1, 0) if op.position is not None else len(dest.attractions), len(dest.attractions))
         dest.attractions.insert(pos, attraction)
         return True
 
@@ -258,7 +259,8 @@ def _apply_single(
             if op.day_index is None or op.day_index >= len(plan.days):
                 return fail("DAILY_OVERLOAD", f"新增目标日无效（day_index={op.day_index}）")
             dest = plan.days[op.day_index]
-            pos = min(op.position if op.position is not None else len(dest.attractions), len(dest.attractions))
+            # 同 move_place：position 为"第几站"（1 基）
+            pos = min(max(op.position - 1, 0) if op.position is not None else len(dest.attractions), len(dest.attractions))
             dest.attractions.insert(pos, new_attraction)
         else:
             src_day, old = _find_attraction(plan, op.target_stable_id)

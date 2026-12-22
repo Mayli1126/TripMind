@@ -23,7 +23,7 @@ PROMPT_VERSIONS = {
     # 其他模块的提示词（版本常量定义在各自文件里，此处登记对账）
     "day_skeleton": "v1",               # day_pipeline_service._SKELETON_PROMPT
     "day_regenerate": "v1",             # day_pipeline_service._DAY_REGENERATE_PROMPT（regenerate_days 逃生舱）
-    "revision_parse": "v6",             # harness/context._PARSE_PROMPT + 会话背景附加段 + 全量推翻安全规则 + 扩词表 + regenerate 分支 + 复合意图分支 + 受保护op的source_quote原文依据(P0-2)
+    "revision_parse": "v7",             # v6 + position 统一"第几站"1基语义说明（修复"移到第二站"被判无变化的 off-by-one 事故；v6=P0-2 source_quote）
     "guide_extract": "v1",              # guide_extract_service._EXTRACT_PROMPT
     "guide_extract_vision": "v1",       # guide_extract_service._VISION_EXTRACT_PROMPT
 }

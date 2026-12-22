@@ -42,6 +42,7 @@ _PARSE_PROMPT = """你是旅行计划的修改指令解析器。把用户的修�
 - remove_place: target_stable_id
 - replace_place: target_stable_id, replacement_name
 - move_place: target_stable_id, day_index, position(可选)
+- **position 一律是"第几站"，从 1 数**：放到第二站传 2，放到开头传 1，不传表示放到当天最后；切勿传 0 基索引
 - reorder_day: day_index, ordered_stable_ids(当日完整顺序)
 - change_duration: target_stable_id, duration_minutes
 - update_description: target_stable_id, description(给单个景点补充或修改介绍文案)
