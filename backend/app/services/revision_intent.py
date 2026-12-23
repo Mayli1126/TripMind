@@ -91,7 +91,18 @@ def fast_order_patch(plan, instruction, version):
         return None
     original = [[a.stable_id for a in day.attractions] for day in plan.days]
     orders = [list(ids) for ids in original]
-    if relation:
+    if day_move:
+        # 优先于 relation：day_move 形态（动词+第N天+位置词）零歧义；
+        # 若让 relation 先吃，"移到第二天最前面"会把"第二天最"当地点误判
+        # （线上 p3 事故：fast 抢解析抛 ClarificationNeeded，LLM 语义层根本没机会介入）
+        source_day, source = _locate(plan, day_move[1])
+        target_day = _day(day_move[2])
+        if not 0 <= target_day < len(orders):
+            raise ClarificationNeeded("目标日期超出了当前行程，请指定行程内的日期。")
+        orders[source_day].remove(source.stable_id)
+        position = 0 if day_move[3] in ("最前面", "最前", "第一位", "第一个", "开头") else len(orders[target_day])
+        orders[target_day].insert(position, source.stable_id)
+    elif relation:
         source_day, source = _locate(plan, relation[1])
         target_day, target = _locate(plan, relation[2])
         if source.stable_id == target.stable_id:
@@ -100,14 +111,6 @@ def fast_order_patch(plan, instruction, version):
         position = orders[target_day].index(target.stable_id)
         if relation[3] in ("后面", "之后", "后"):
             position += 1
-        orders[target_day].insert(position, source.stable_id)
-    elif day_move:
-        source_day, source = _locate(plan, day_move[1])
-        target_day = _day(day_move[2])
-        if not 0 <= target_day < len(orders):
-            raise ClarificationNeeded("目标日期超出了当前行程，请指定行程内的日期。")
-        orders[source_day].remove(source.stable_id)
-        position = 0 if day_move[3] in ("最前面", "最前", "第一位", "第一个", "开头") else len(orders[target_day])
         orders[target_day].insert(position, source.stable_id)
     else:
         first_day, first = _locate(plan, swap[1])
