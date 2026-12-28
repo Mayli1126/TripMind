@@ -36,7 +36,7 @@ from ..services.tourism_research_service import (
     TourismResearchError, bind_researched_request, enforce_researched_plan, research_tourism,
 )
 from ..infrastructure.applog import get_logger
-from .state import PlanningState
+from .state import PLANNING_STATE_SCHEMA_VERSION, PlanningState
 
 # 局部修复专用客户端：受约束的结构化小任务（只动 editable 天、加备用候选），
 # 优先 flash 级快模型（LLM_PATCH_MODEL，比主模型快数倍）；未配置回退主模型。进程级缓存。
@@ -85,6 +85,31 @@ class PlanningWaitingInput(Exception):
     def __init__(self, question: Optional[dict[str, Any]] = None) -> None:
         self.question = question or {}
         super().__init__("规划任务等待用户确认")
+
+
+class CheckpointIncompatibleError(RuntimeError):
+    """存量断点的 schema_version 与当前图结构不兼容。"""
+
+
+def _is_checkpoint_compatible(checkpoint: Any) -> tuple[bool, str]:
+    """校验 checkpoint.values.schema_version 是否匹配当前图版本。
+
+    平滑升级策略（expand-and-contract）：
+    - 空断点视为兼容；
+    - 缺失 schema_version 视为版本号上线前的 legacy 存量断点，允许平滑继续
+      （避免首次发版时把正在确认/已完成的存量任务整批作废）；
+    - 一旦显式写入了 schema_version，则必须与当前 PLANNING_STATE_SCHEMA_VERSION 相等。
+    """
+    if not checkpoint or not getattr(checkpoint, "values", None):
+        return True, ""
+    if "schema_version" not in checkpoint.values:
+        return True, ""
+    found = checkpoint.values.get("schema_version")
+    if found is None:
+        return True, ""
+    if found != PLANNING_STATE_SCHEMA_VERSION:
+        return False, f"schema_v{found}!=v{PLANNING_STATE_SCHEMA_VERSION}"
+    return True, ""
 
 
 def _get_planner() -> MultiAgentTripPlanner:
@@ -1033,7 +1058,19 @@ def run_planning_graph(
             }
         }
         graph=get_planning_graph()
-        checkpoint=graph.get_state(config) if recover and job_id and graph.checkpointer else None
+        should_inspect = bool((recover or resume_value is not None) and job_id and graph.checkpointer)
+        checkpoint = graph.get_state(config) if should_inspect else None
+        compatible, compat_reason = _is_checkpoint_compatible(checkpoint)
+        if not compatible:
+            emit("runtime", "checkpoint", "incompatible", reason=compat_reason)
+            if resume_value is not None:
+                raise CheckpointIncompatibleError("规划流程已更新，旧确认卡片已失效，请重新生成行程")
+            # 自动恢复场景：安全丢弃不兼容旧断点，回退为新状态重跑，不带病继续。
+            try:
+                graph.checkpointer.delete_thread(job_id)
+            except Exception:
+                pass
+            checkpoint = None
         if checkpoint and checkpoint.values and not checkpoint.next and checkpoint.values.get('result'):
             return _as_plan(checkpoint.values['result'])
         interrupted=bool(checkpoint and any(getattr(task,'interrupts',()) for task in checkpoint.tasks))
@@ -1049,20 +1086,19 @@ def run_planning_graph(
         if resume_value is not None and job_id:
             payload: Any = Command(resume=resume_value)
         elif checkpoint and checkpoint.next and not interrupted:
-            from ..infrastructure.task_trace import emit
             emit('runtime','checkpoint','resumed',reason='pending_nodes')
             payload=None
         elif checkpoint and (checkpoint.next or interrupted):
             # 有可续的断点：可能是待执行节点，也可能只剩"等人回答"的那个节点。
             # 后者在普通失败重试时（不是用户回答）会重新进入该节点并再次暂停、重建卡片，
             # 比从头跑一遍所有研究节点便宜得多。
-            from ..infrastructure.task_trace import emit
             emit('runtime','checkpoint','resumed',reason='pending_nodes' if checkpoint.next else 'rebuilt_interrupt')
             payload=None
         else:
             payload = PlanningState(
                 # 债 4：原来的 mode="plan" 已删——它只写不读，"哪张图"由入口函数
                 # 本身决定，不需要 state 里再背一个标签字段。
+                schema_version=PLANNING_STATE_SCHEMA_VERSION,
                 job_id=job_id,
                 request=request,
                 warnings=[],
@@ -1084,6 +1120,8 @@ def run_planning_graph(
             return result
         raise RuntimeError("规划图未产出结果")
     except PlanningWaitingInput:
+        raise
+    except CheckpointIncompatibleError:
         raise
     except TourismResearchError as exc:
         # 核验失败属于明确业务失败，不能变成带虚构景点的“成功参考计划”。

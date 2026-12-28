@@ -18,6 +18,11 @@ from typing import Annotated, Any, Optional, TypedDict
 
 from ..models.schemas import TripPlan, TripRequest
 
+# PlanningState 持久化结构版本号：
+# 任何增删/重命名跨节点字段或破坏性变更枚举语义时必须 +1，
+# run_planning_graph 恢复断点时会校验此字段，防止发版前的存量断点静默跑歪。
+PLANNING_STATE_SCHEMA_VERSION = 1
+
 
 def merge_context(left: Optional[dict], right: Optional[dict]) -> dict:
     """context 字段级合并：并行节点各自写入自己的 key。"""
@@ -52,6 +57,7 @@ class PlanningState(_PlanningBase, total=False):
     修改图相关的字段已迁去 RevisionState，别在这里再加"修改"用的键。
     """
 
+    schema_version: int
     planner_response: str
     replan_count: int
     max_repairs: int        # 交付段循环②的修复轮上限（run_planning_graph 建初值，默认 1）
