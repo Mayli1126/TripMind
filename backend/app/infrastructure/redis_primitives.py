@@ -15,6 +15,7 @@ decide 回调里，原语只负责"到期扫描 + 原子领取 + 令牌校验"�
 
 from __future__ import annotations
 
+import json
 import time
 from typing import Any, Callable, Iterable, Optional, Sequence
 
@@ -180,3 +181,144 @@ class RedisLock:
             return (lambda p: p.delete(self.key)), True
 
         return watch_tx(self.client, (self.key,), decide, attempts=1) is not ABORTED
+
+
+# 原子守卫式 Hash 更新 + 可选 SSE 事件追加 + 终态清理 Lua 脚本：
+# KEYS: [hash_key, lease_key, events_key, seq_key, admission_key, retry_key]
+# ARGV: [lease_token, ttl, allowed_json, fields_json, event_json, is_terminal,
+#        admission_member, monotonic_progress]
+_GUARDED_WRITE_AND_EVENT_LUA = """
+local hash_key = KEYS[1]
+local lease_key = KEYS[2]
+local events_key = KEYS[3]
+local seq_key = KEYS[4]
+local admission_key = KEYS[5]
+local retry_key = KEYS[6]
+
+local lease_token = ARGV[1]
+local ttl = tonumber(ARGV[2])
+local allowed_json = ARGV[3]
+local fields_json = ARGV[4]
+local event_json = ARGV[5]
+local is_terminal = ARGV[6] == '1'
+local admission_member = ARGV[7]
+local monotonic_progress = ARGV[8] == '1'
+
+if redis.call('EXISTS', hash_key) == 0 then
+    return 0
+end
+
+if lease_token ~= '' then
+    if redis.call('GET', lease_key) ~= lease_token then
+        return 0
+    end
+end
+
+if allowed_json ~= '' then
+    local current_status = redis.call('HGET', hash_key, 'status')
+    if not current_status then
+        return 0
+    end
+    local allowed = cjson.decode(allowed_json)
+    local ok = false
+    for _, s in ipairs(allowed) do
+        if s == current_status then
+            ok = true
+            break
+        end
+    end
+    if not ok then
+        return 0
+    end
+end
+
+local fields = cjson.decode(fields_json)
+local final_progress = nil
+if monotonic_progress and fields['progress'] ~= nil then
+    local old_p = tonumber(redis.call('HGET', hash_key, 'progress') or '0') or 0
+    local new_p = tonumber(fields['progress']) or 0
+    if new_p < old_p then
+        new_p = old_p
+    end
+    final_progress = new_p
+    fields['progress'] = tostring(new_p)
+end
+
+local hset_args = {}
+for k, v in pairs(fields) do
+    table.insert(hset_args, k)
+    table.insert(hset_args, tostring(v))
+end
+if #hset_args > 0 then
+    redis.call('HSET', hash_key, unpack(hset_args))
+end
+redis.call('EXPIRE', hash_key, ttl)
+
+if event_json ~= '' then
+    local evt = cjson.decode(event_json)
+    local seq = redis.call('INCR', seq_key) - 1
+    evt['sequence'] = seq
+    if final_progress ~= nil then
+        evt['progress'] = final_progress
+    end
+    redis.call('RPUSH', events_key, cjson.encode(evt))
+    redis.call('EXPIRE', events_key, ttl)
+    redis.call('EXPIRE', seq_key, ttl)
+end
+
+if is_terminal then
+    if admission_member ~= '' then
+        redis.call('HDEL', admission_key, admission_member)
+    end
+    local retry_member = redis.call('HGET', hash_key, 'retry_member')
+    if retry_member and retry_member ~= '' then
+        redis.call('ZREM', retry_key, retry_member)
+        redis.call('HDEL', hash_key, 'retry_member')
+    end
+end
+
+return 1
+"""
+
+
+def guarded_hash_write_and_event(
+    client,
+    *,
+    hash_key: str,
+    lease_key: str,
+    events_key: str,
+    seq_key: str,
+    admission_key: str,
+    retry_key: str,
+    lease_token: str = "",
+    ttl: int = 86400,
+    allowed: Optional[Iterable[str]] = None,
+    fields: dict[str, str],
+    event: Optional[dict[str, Any]] = None,
+    is_terminal: bool = False,
+    admission_member: str = "",
+    monotonic_progress: bool = False,
+) -> bool:
+    """用单次 Lua 脚本原子完成：存在性/租约/状态守卫 + Hash 更新 + 事件追加 + 终态清理。"""
+    allowed_json = json.dumps(list(allowed), ensure_ascii=False) if allowed is not None else ""
+    fields_json = json.dumps(fields, ensure_ascii=False)
+    event_json = json.dumps(event, ensure_ascii=False, default=str) if event is not None else ""
+    result = client.eval(
+        _GUARDED_WRITE_AND_EVENT_LUA,
+        6,
+        hash_key,
+        lease_key,
+        events_key,
+        seq_key,
+        admission_key,
+        retry_key,
+        lease_token or "",
+        str(ttl),
+        allowed_json,
+        fields_json,
+        event_json,
+        "1" if is_terminal else "0",
+        admission_member,
+        "1" if monotonic_progress else "0",
+    )
+    return bool(int(result or 0))

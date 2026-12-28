@@ -146,13 +146,14 @@ class RedisJobStore:
 
     def cancel(self, job_id: str) -> Optional[PlanningJobResponse]:
         from ..infrastructure import redis_client
+        from .job_state_machine import CANCELLABLE_STATES, JobStatus, TERMINAL_STATES
 
         state = redis_client.get_job_state(job_id)
         if not state:
             return None
         status = state.get('status')
-        if status not in {'completed', 'failed', 'cancelled', 'cancelling'}:
-            redis_client.transition_job(job_id, {'queued', 'running', 'retrying', 'waiting_input'},
+        if status not in TERMINAL_STATES and status != JobStatus.CANCELLING.value:
+            redis_client.transition_job(job_id, CANCELLABLE_STATES,
                                         status='cancelling', stage='cancelling', message='正在停止任务执行',
                                         waiting_input='', updated_at=_now().isoformat())
             if not redis_client._get_client().exists(f'trip:job:{job_id}:lease'):
@@ -173,7 +174,11 @@ class RedisJobStore:
     def mark_resumed(self, job_id: str) -> None:
         """用户已提交确认：清除 waiting_input 载荷，任务回到队列等 Worker 恢复。"""
         from ..infrastructure import redis_client
+        from .job_state_machine import JobStatus, allowed_from
 
-        redis_client.set_job_state(job_id, waiting_input=None)
+        redis_client.guarded_job_write(
+            job_id, "", dict(waiting_input=None),
+            allowed=allowed_from(JobStatus.QUEUED.value),
+        )
         from .planning_job_service import RedisJobRecorder
         RedisJobRecorder(job_id).update(0, "queued", "已收到用户确认，任务重新入队", "queued")

@@ -55,7 +55,10 @@ def _execute(message_id, fields, recovered=False):
         if recovery_count>3:
             recorder.fail("任务多次异常退出，请使用任务编号联系管理员。")
             acknowledge=True; return
-        redis_client.set_job_state(job_id,recovery_count=recovery_count)
+        from .job_state_machine import ACTIVE_STATES
+        redis_client.guarded_job_write(
+            job_id, token, {"recovery_count": recovery_count}, allowed=ACTIVE_STATES,
+        )
         if not redis_client.heartbeat_job(job_id,token,message_id):
             return
         recorder.mark_started(attempt)

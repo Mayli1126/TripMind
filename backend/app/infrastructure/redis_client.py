@@ -16,7 +16,7 @@ from datetime import date, timedelta
 from typing import Any, Optional
 
 from ..config import get_settings
-from .redis_primitives import DelayQueue, RedisLock
+from .redis_primitives import DelayQueue, RedisLock, guarded_hash_write_and_event
 
 _STREAM = "trip:jobs"
 _GROUP = "planner"
@@ -231,7 +231,8 @@ def replay_dead_letter(entry_id: str) -> dict[str, Any]:
     state = get_job_state(job_id)
     if not state:
         return {"status": "expired", "job_id": job_id}
-    if state.get("status") not in {"completed", "failed", "cancelled"}:
+    from ..services.job_state_machine import TERMINAL_STATES
+    if state.get("status") not in TERMINAL_STATES:
         return {"status": "rejected", "job_id": job_id,
                 "current_status": state.get("status")}
     try:
@@ -325,20 +326,8 @@ def reclaim_jobs():
 
 
 def transition_job(job_id, allowed, **fields):
-    """取消与恢复采用条件更新，迟到的写入不能推翻终态决策。"""
-    from redis.exceptions import WatchError
-    key=f'trip:job:{job_id}'; client=_get_client()
-    for _ in range(8):
-        with client.pipeline() as pipe:
-            try:
-                pipe.watch(key)
-                if pipe.hget(key,'status') not in allowed:
-                    pipe.unwatch(); return False
-                pipe.multi(); pipe.hset(key,mapping={k:'' if v is None else str(v) for k,v in fields.items()})
-                pipe.expire(key,_JOB_TTL); pipe.execute(); return True
-            except WatchError:
-                continue
-    return False
+    """取消与恢复采用原子守卫更新（Lua），迟到的写入不能推翻终态决策。"""
+    return guarded_job_write(job_id, "", fields, allowed=allowed)
 
 
 def _delete_thread_checkpoints(job_id: str) -> None:
@@ -367,44 +356,56 @@ def _delete_thread_checkpoints(job_id: str) -> None:
              "status": "failed", "error_type": type(exc).__name__})
 
 
-def guarded_job_write(job_id, token, fields, allowed=None):
+def guarded_job_write(job_id, token, fields, allowed=None, *,
+                      event: Optional[dict[str, Any]] = None,
+                      monotonic_progress: bool = False):
     """
-    守卫式写入任务字段：仅当「任务存在 + 租约令牌匹配 + 状态合法」时才写入。
+    守卫式写入任务字段（Redis Lua 原子执行）：
+    仅当「任务存在 + 租约令牌匹配 + 状态合法」时才更新 Hash；
+    传入 event 时在同一 Lua 脚本内原子 INCR sequence 并 RPUSH 事件列表；
+    目标状态为终态时原子清理 admission 与 retry 记录，提交后再清理 checkpoint。
 
     - token: 租约令牌。持锁 worker 写状态时传入自己的 token 验明正身；
-             None 表示无租约要求（管理面直接写）
+             None / '' 表示无租约要求（管理面直接写）
     - fields: 要写入的字段字典（值可为任意类型，统一规整为字符串）
-    - allowed: 允许的状态白名单（如只许 RUNNING→SUCCEEDED），None 不限
+    - allowed: 允许的前置状态白名单，None 不限
+    - event: 可选的 SSE 事件 dict（不含 sequence，Lua 内原子生成）
+    - monotonic_progress: True 时对 progress 字段执行 max(old, new) 单调钳制
 
-    返回 True=写入成功；False=任务消失/令牌不符/状态不允许/重试 8 轮全撞车
+    返回 True=写入成功；False=任务消失/令牌不符/状态不允许
     """
-    from redis.exceptions import WatchError
-    key=f'trip:job:{job_id}'; lease=f'{key}:lease'; client=_get_client()
-    for _ in range(8):
-        with client.pipeline() as pipe:
-            try:
-                pipe.watch(key,lease)
-                state=pipe.hgetall(key)
-                if not state or (token and pipe.get(lease)!=token) or (allowed is not None and state.get('status') not in allowed):
-                    pipe.unwatch(); return False
-                values={k:json.dumps(v,ensure_ascii=False,default=str) if isinstance(v,(dict,list)) else '' if v is None else str(v) for k,v in fields.items()}
-                pipe.multi(); pipe.hset(key,mapping=values); pipe.expire(key,_JOB_TTL)
-                from ..services.job_admission import TERMINAL, ADMISSION_KEY
-                is_terminal = fields.get('status') in TERMINAL
-                if is_terminal:
-                    pipe.hdel(ADMISSION_KEY, job_id)
-                    if state.get('retry_member'):
-                        pipe.zrem(_RETRY,state['retry_member'])
-                        pipe.hdel(key,'retry_member')
-                pipe.execute()
-                # 断点清理放在事务提交之后：delete_thread 内部是"搜索+删除"多步
-                # 操作，塞不进上面的 WATCH 事务；且终态写入成功后才值得清理。
-                if is_terminal:
-                    _delete_thread_checkpoints(job_id)
-                return True
-            except WatchError:
-                continue
-    return False
+    from ..services.job_admission import ADMISSION_KEY
+    from ..services.job_state_machine import is_terminal as _is_terminal
+
+    key = f'trip:job:{job_id}'
+    values = {
+        k: json.dumps(v, ensure_ascii=False, default=str)
+        if isinstance(v, (dict, list)) else ('' if v is None else str(v))
+        for k, v in fields.items()
+    }
+    is_term = _is_terminal(fields.get('status'))
+    committed = guarded_hash_write_and_event(
+        _get_client(),
+        hash_key=key,
+        lease_key=f'{key}:lease',
+        events_key=f'{key}:events',
+        seq_key=f'{key}:events:seq',
+        admission_key=ADMISSION_KEY,
+        retry_key=_RETRY,
+        lease_token=token or '',
+        ttl=_JOB_TTL,
+        allowed=allowed,
+        fields=values,
+        event=event,
+        is_terminal=is_term,
+        admission_member=job_id,
+        monotonic_progress=monotonic_progress,
+    )
+    # 断点清理放在原子提交之后：delete_thread 内部是"搜索+删除"多步操作，
+    # 无法进 Lua 脚本；且终态写入成功后才值得清理。
+    if committed and is_term:
+        _delete_thread_checkpoints(job_id)
+    return committed
 
 
 def publish_job(job_id, job_type, payload, initial):

@@ -93,22 +93,29 @@ class RedisJobRecorder:
 
     def mark_started(self, attempt: int = 0) -> None:
         from ..infrastructure import redis_client
+        from .job_state_machine import JobStatus, allowed_from
 
         self.started_at = _now()
         state = redis_client.get_job_state(self.job_id) or {}
         self.created_at = datetime.fromisoformat(state["created_at"]) if state.get("created_at") else self.created_at
         metrics = json.loads(state.get("metrics") or "{}")
         metrics["retry_count"] = max(metrics.get("retry_count", 0), attempt)
-        if attempt:
-            metrics["agent_duration_ms"] = {}
-            metrics["degraded_agents"] = []
-            redis_client.set_job_state(self.job_id, agents={}, agent_started_at={})
-        redis_client.set_job_state(
-            self.job_id,
+        fields: dict[str, Any] = dict(
             started_at=state.get("started_at") or self.started_at.isoformat(),
             attempt=attempt,
             updated_at=self.started_at.isoformat(),
             metrics=metrics,
+        )
+        if attempt:
+            metrics["agent_duration_ms"] = {}
+            metrics["degraded_agents"] = []
+            fields["agents"] = {}
+            fields["agent_started_at"] = {}
+        redis_client.guarded_job_write(
+            self.job_id,
+            self.lease_token,
+            fields,
+            allowed=allowed_from(JobStatus.RUNNING.value),
         )
         self.update(2, "starting", "正在准备地图工具与规划服务", "running")
 
@@ -161,7 +168,9 @@ class RedisJobRecorder:
                 "duration_ms": duration_ms,
             }
 
-        if status in {"completed", "failed", "cancelled"}:
+        from .job_state_machine import MUTABLE_STATES, TERMINAL_STATES, allowed_from
+
+        if status in TERMINAL_STATES:
             created = datetime.fromisoformat(state.get("created_at")) if state.get("created_at") else now
             metrics["total_duration_ms"] = _elapsed_ms(created, now)
             logger.info(f"[planning:{self.job_id}] {status} total={metrics['total_duration_ms']}ms stages={json.dumps(metrics.get('stage_duration_ms', {}))}")
@@ -172,48 +181,55 @@ class RedisJobRecorder:
                 merge_diagnostic(diagnostics,{**call,'status':'cancelled' if status=='cancelled' else 'interrupted',
                     'timestamp':now.isoformat(),'duration_ms':_elapsed_ms(datetime.fromisoformat(call['timestamp']),now) if call.get('timestamp') else 0})
             redis_client.guarded_job_write(self.job_id,self.lease_token,{'diagnostics':diagnostics},
-                                          allowed={'queued','running','retrying','waiting_input','cancelling'})
+                                          allowed=MUTABLE_STATES)
         metrics["degraded_agents"] = sorted(
             key for key, value in agents.items() if value["status"] == "degraded"
         )
 
-        current_progress = int(state.get("progress") or 0)
-        new_progress = max(current_progress, progress)
-        allowed={'queued','running','retrying','waiting_input'}
-        if status == 'cancelled':
-            allowed.add('cancelling')
-        written=redis_client.guarded_job_write(
-            self.job_id, self.lease_token, dict(
-            status=status,
-            progress=new_progress,
-            stage=stage,
-            message=message,
-            updated_at=now.isoformat(),
-            agents=agents,
-            metrics=metrics,
-            agent_started_at={k: v.isoformat() for k, v in agent_started.items()},
-        ),allowed=allowed)
-        if written:
-            self._append(new_progress, stage, message, status, agent, agent_status, duration_ms)
+        # 状态迁移 + progress 单调钳制 + SSE 事件追加在单个 Redis Lua 脚本内原子提交。
+        allowed = allowed_from(status)
+        event = build_job_event(progress, stage, message, status, agent, agent_status, duration_ms)
+        redis_client.guarded_job_write(
+            self.job_id,
+            self.lease_token,
+            dict(
+                status=status,
+                progress=progress,
+                stage=stage,
+                message=message,
+                updated_at=now.isoformat(),
+                agents=agents,
+                metrics=metrics,
+                agent_started_at={k: v.isoformat() for k, v in agent_started.items()},
+            ),
+            allowed=allowed,
+            event=event,
+            monotonic_progress=True,
+        )
 
     def complete(self, result: TripPlan) -> None:
         from ..infrastructure import redis_client
+        from .job_state_machine import JobStatus, allowed_from
 
-        redis_client.guarded_job_write(self.job_id,self.lease_token,dict(data=result.model_dump_json(),waiting_input=None),allowed={'running'})
+        redis_client.guarded_job_write(self.job_id,self.lease_token,dict(data=result.model_dump_json(),waiting_input=None),allowed=allowed_from(JobStatus.COMPLETED.value))
         self.update(100, "completed", "旅行计划已准备完成", "completed")
 
     def fail(self, error: str) -> None:
         from ..infrastructure import redis_client
+        from .job_state_machine import CANCELLABLE_STATES, JobStatus
 
-        redis_client.guarded_job_write(self.job_id,self.lease_token,dict(error=error,waiting_input=None),allowed={'queued','running','retrying'})
+        # 失败字段写入限定在非 cancelling 的可失败状态（waiting_input 允许超时失败但保持原守卫收窄）
+        allowed = CANCELLABLE_STATES - {JobStatus.WAITING_INPUT.value}
+        redis_client.guarded_job_write(self.job_id,self.lease_token,dict(error=error,waiting_input=None),allowed=allowed)
         self.update(100, "failed", "规划失败，请稍后重试", "failed")
 
     def waiting_input(self, question: dict) -> None:
         """interrupt 落地：任务暂停等待用户确认，断点保留在 Checkpointer。"""
         from ..infrastructure import redis_client
+        from .job_state_machine import JobStatus
 
         question = question or {}
-        redis_client.guarded_job_write(self.job_id,self.lease_token,dict(waiting_input=question),allowed={'running'})
+        redis_client.guarded_job_write(self.job_id,self.lease_token,dict(waiting_input=question),allowed={JobStatus.RUNNING.value})
         self.update(
             int(question.get("progress") or 90),
             str(question.get("type") or "waiting_input"),
@@ -223,17 +239,20 @@ class RedisJobRecorder:
 
     def cancel(self):
         from ..infrastructure import redis_client
+        from .job_state_machine import JobStatus, allowed_from
+
         redis_client.guarded_job_write(self.job_id,self.lease_token,dict(data='',error='',waiting_input=None),
-                                      allowed={'queued','running','retrying','waiting_input','cancelling'})
+                                      allowed=allowed_from(JobStatus.CANCELLED.value))
         self.update(0,'cancelled','任务已取消，后续步骤不会继续执行','cancelled')
 
     def diagnostic(self,event):
         from ..infrastructure import redis_client, task_trace
+        from .job_state_machine import DIAGNOSTIC_STATES
         with self._update_lock:
             state=redis_client.get_job_state(self.job_id) or {}
             diagnostics=json.loads(state.get('diagnostics') or '{}')
             merge_diagnostic(diagnostics,event)
-            if redis_client.guarded_job_write(self.job_id,self.lease_token,{'diagnostics':diagnostics},allowed={'running','waiting_input'}):
+            if redis_client.guarded_job_write(self.job_id,self.lease_token,{'diagnostics':diagnostics},allowed=DIAGNOSTIC_STATES):
                 task_trace.log(event)
 
     # -- 事件与读取 ------------------------------------------------------
