@@ -20,7 +20,13 @@ from .mcp_client import MCPToolAdapter
 from .task_trace import emit, span
 from .tool_provider import (QUARANTINE_STREAK, ToolProvider, provider_kind,
                             provider_name, tool_health)
-from ..harness.budget import BudgetController, BudgetExceeded, BudgetPolicy
+from ..harness.budget import BudgetController, BudgetExceeded, BudgetPolicy, NoProgressExceeded
+from ..harness.idempotency import (
+    DEFAULT_NEGATIVE_TTL,
+    DEFAULT_SUCCESS_TTL,
+    ToolResultStore,
+    make_tool_idempotency_key,
+)
 from ..harness.protocol import ToolCallRecord
 
 
@@ -141,13 +147,25 @@ class SimpleAgent:
                 return hint
         return None
 
-    def _execute(self, call: dict, registry: dict, memo: dict) -> tuple[str, bool]:
+    def _execute(
+        self,
+        call: dict,
+        registry: dict,
+        memo: dict,
+        *,
+        idempotency_store: Optional[ToolResultStore] = None,
+        idempotency_scope: str = "",
+    ) -> tuple[str, bool, bool, str]:
+        """执行单次工具调用。
+
+        返回 (serialized_result, ok, hit_memo, error_code)。
+        """
         name, raw = call["function"]["name"], call["function"]["arguments"]
         if name not in registry:
             emit("agent_tool", "execute", "rejected", error_type="unknown_tool")
             return self._error("unknown_tool", "工具未注册或未授权，请使用已提供的工具",
                                kind="retryable",
-                               suggestion="改用本轮工具清单中的其他工具，或基于已有信息作答"), False
+                               suggestion="改用本轮工具清单中的其他工具，或基于已有信息作答"), False, False, "unknown_tool"
         provider, kind = registry[name][3]
 
         def record(ok: bool, error_type: str | None = None) -> None:
@@ -156,7 +174,7 @@ class SimpleAgent:
         if not isinstance(raw, str) or len(raw) > self.MAX_ARGUMENT_CHARS:
             record(False, "invalid_arguments")
             return self._error("invalid_arguments", "工具参数必须是长度受限的 JSON 字符串",
-                               kind="retryable", suggestion="精简参数后重试"), False
+                               kind="retryable", suggestion="精简参数后重试"), False, False, "invalid_arguments"
         try:
             # 拒绝 NaN 等非标准 JSON 值，不再静默转换字符串、布尔或小数类型。
             def invalid_constant(value):
@@ -178,13 +196,27 @@ class SimpleAgent:
             record(False, "invalid_arguments")
             return self._error("invalid_arguments", "参数校验失败，请按工具定义修正",
                                kind="retryable", suggestion="按 error.path 与 rule 修正参数后重试",
-                               path=path, rule=rule), False
+                               path=path, rule=rule), False, False, "invalid_arguments"
         key = (name, json.dumps(params, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
         if key in memo:
             # 仅在当前运行内复用只读查询，包括结果未知的失败，避免循环重复请求。
             # 命中本轮备忘不代表上游被调用过，因此不计入工具健康度。
             emit("agent_tool", "execute", "completed", hit="run_memo")
-            return memo[key]
+            cached_text, cached_ok = memo[key]
+            err_code = "" if cached_ok else self._extract_error_code(cached_text)
+            return cached_text, cached_ok, True, err_code
+        idem_key: Optional[str] = None
+        if idempotency_store is not None:
+            idem_key = make_tool_idempotency_key(idempotency_scope or self.name, name, params)
+            persisted = idempotency_store.get(idem_key)
+            if persisted is not None:
+                cached_text, cached_ok = persisted
+                emit("agent_tool", "execute", "completed", hit="idempotency_store")
+                memo[key] = (cached_text, cached_ok)
+                err_code = "" if cached_ok else self._extract_error_code(cached_text)
+                return cached_text, cached_ok, True, err_code
+        cache_ttl: Optional[int] = None
+        err_code = ""
         try:
             # 超时及地图服务配额仍由 MCP 会话管理器和 provider_guard 统一执行。
             with span("agent_tool", "execute", call_id=call["id"], reason=name):
@@ -194,35 +226,56 @@ class SimpleAgent:
             text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
             value = (json.dumps({"ok": True, "data": text[:self.MAX_RESULT_CHARS],
                                  "truncated": len(text) > self.MAX_RESULT_CHARS}, ensure_ascii=False), True)
+            cache_ttl = DEFAULT_SUCCESS_TTL
             record(True)
         except ToolCallingError:
             # 空结果单独成契约：多数情况下换个关键词/全称就能查到，模型可自修。
             emit("agent_tool", "result", "failed", error_type="empty_result")
             record(False, "empty_result")
+            err_code = "empty_result"
+            cache_ttl = DEFAULT_NEGATIVE_TTL
             value = (self._error("empty_result", "工具未返回任何匹配结果",
                                  kind="retryable",
                                  suggestion=self._tool_hint(name) or "换个更精确的关键词或地点全称重试"), False)
         except Exception as exc:
-            # 不自动重放结果未知的调用，不暴露可能含密钥的异常正文。
+            # 不自动重放结果未知的调用，不暴露可能含密钥的异常正文；瞬时故障不写入跨运行幂等缓存。
             emit("agent_tool", "result", "failed", error_type=type(exc).__name__)
             record(False, type(exc).__name__)
             timed_out = isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower()
-            value = (self._error("upstream_timeout" if timed_out else "tool_failed",
+            err_code = "upstream_timeout" if timed_out else "tool_failed"
+            value = (self._error(err_code,
                                  "上游服务超时" if timed_out else "工具未能返回可靠结果；不能据此声称查询成功或编造事实",
                                  kind="fatal",
                                  suggestion="本轮不要重复相同调用；换用其他工具或基于已有信息作答"), False)
         memo[key] = value
-        return value
+        if idempotency_store is not None and idem_key is not None and cache_ttl is not None:
+            idempotency_store.set(idem_key, value[0], value[1], ttl_seconds=cache_ttl)
+        return value[0], value[1], False, err_code
+
+    @staticmethod
+    def _extract_error_code(serialized: str) -> str:
+        try:
+            payload = json.loads(serialized)
+            return str((payload.get("error") or {}).get("code") or "tool_failed")
+        except (TypeError, ValueError, AttributeError):
+            return "tool_failed"
 
     def run(self, input_text: str, max_tool_iterations: int = 3, *,
-            budget: BudgetController | None = None, **kwargs: Any) -> str:
+            budget: BudgetController | None = None,
+            idempotency_store: Optional[ToolResultStore] = None,
+            idempotency_scope: str = "",
+            **kwargs: Any) -> str:
         if not isinstance(max_tool_iterations, int) or not 1 <= max_tool_iterations <= 8:
             raise ValueError("工具调用轮数必须在 1 到 8 之间")
         self.last_tool_runs = []
         # 预算统一由 BudgetController 记账：未注入时按本轮参数建一份等价策略，
-        # 行为与原实现（轮数上限 + MAX_CALLS）完全一致。
+        # 行为与原实现（轮数上限 + MAX_CALLS + 连败 3 次隔离后总结）完全一致；
+        # 显式注入 BudgetPolicy(max_no_progress=2) 时启用更激进的提前熔断。
         budget = budget or BudgetController(BudgetPolicy(
-            max_iterations=max_tool_iterations, max_tool_calls=self.MAX_CALLS))
+            max_iterations=max_tool_iterations,
+            max_tool_calls=self.MAX_CALLS,
+            max_no_progress=None,
+        ))
         registry = self._registry()
         if (self.tools or self.require_tool) and not registry:
             raise ToolCallingError("没有已授权的只读工具，请检查地图工具配置")
@@ -286,20 +339,31 @@ class SimpleAgent:
             messages.append(assistant)
             # 阶段三并行：同轮多个只读调用并发执行；每个线程携带独立上下文副本，
             # 保证 contextvar 诊断不因线程而丢失。结果按原顺序配对 tool_call_id。
+            def _exec_one(call: dict):
+                return self._execute(
+                    call, registry, memo,
+                    idempotency_store=idempotency_store,
+                    idempotency_scope=idempotency_scope,
+                )
+
             if len(calls) == 1:
-                results = [self._execute(calls[0], registry, memo)]
+                results = [_exec_one(calls[0])]
             else:
                 contexts = [copy_context() for _ in calls]
                 with ThreadPoolExecutor(max_workers=min(4, len(calls))) as pool:
-                    futures = [pool.submit(ctx.run, self._execute, call, registry, memo)
+                    futures = [pool.submit(ctx.run, _exec_one, call)
                                for ctx, call in zip(contexts, calls)]
                     results = [future.result() for future in futures]
-            for call, (content, ok) in zip(calls, results):
+            round_signatures: list[tuple[str, str, bool, str]] = []
+            all_memo_hit = True
+            for call, (content, ok, hit_memo, err_code) in zip(calls, results):
+                all_memo_hit = all_memo_hit and hit_memo
                 successes += int(ok)
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": content})
                 tool_name = call["function"]["name"]
+                raw_args = call["function"].get("arguments") or "{}"
                 try:
-                    arguments = json.loads(call["function"].get("arguments") or "{}")
+                    arguments = json.loads(raw_args)
                 except (TypeError, ValueError):
                     arguments = {}
                 if not isinstance(arguments, dict):
@@ -310,8 +374,14 @@ class SimpleAgent:
                     "ok": ok,
                     "result": content[:2000],
                 })
+                round_signatures.append((
+                    tool_name,
+                    json.dumps(arguments, sort_keys=True, ensure_ascii=False, separators=(",", ":")),
+                    ok,
+                    err_code or ("ok" if ok else "tool_failed"),
+                ))
                 budget.charge(ToolCallRecord(tool=tool_name, ok=ok,
-                                             error_kind=None if ok else "tool_failed"))
+                                             error_kind=None if ok else (err_code or "tool_failed")))
                 fail_streak[tool_name] = 0 if ok else fail_streak.get(tool_name, 0) + 1
                 if fail_streak[tool_name] >= QUARANTINE_STREAK and tool_name in registry:
                     provider, kind = registry[tool_name][3]
@@ -322,6 +392,11 @@ class SimpleAgent:
                     messages.append({"role": "system", "content":
                                      f"工具 {tool_name} 连续失败已临时停用；请改用其余工具，"
                                      "或基于已获取的信息作答，不要再调用该工具。"})
+            try:
+                budget.record_round(round_signatures, all_memo_hit=all_memo_hit)
+            except NoProgressExceeded as exc:
+                emit("agent_tool", "loop", "circuit_broken", reason="no_progress")
+                raise ToolCallingError(exc.reason) from exc
         else:
             raise ToolCallingError("工具调用未能在限制内完成")
         # 只有完整回答才进入历史；失败或半轮工具调用不会污染后续对话。

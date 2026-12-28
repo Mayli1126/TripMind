@@ -10,15 +10,23 @@
 设计约定：harness 只依赖模型层与基础设施，不依赖服务/图模块——依赖方向是
 graphs/services -> harness -> models。见 docs/agent-arch-plan.md。
 """
-from .budget import BudgetController, BudgetPolicy, BudgetExceeded
+from .budget import BudgetController, BudgetPolicy, BudgetExceeded, NoProgressExceeded
 from .context import ContextBuilder
+from .idempotency import (
+    CallbackToolResultStore,
+    MemoryToolResultStore,
+    ToolResultStore,
+    make_tool_idempotency_key,
+)
 from .protocol import PromptContext, ToolCallRecord, Verdict
 from .recovery import RecoveryPolicy, RecoveryAction
 from .tools import ToolDispatcher
 from .verify import ActVerifier
 
 __all__ = [
-    "BudgetController", "BudgetPolicy", "BudgetExceeded",
+    "BudgetController", "BudgetPolicy", "BudgetExceeded", "NoProgressExceeded",
+    "CallbackToolResultStore", "MemoryToolResultStore", "ToolResultStore",
+    "make_tool_idempotency_key",
     "ContextBuilder", "PromptContext", "ToolCallRecord", "Verdict",
     "RecoveryPolicy", "RecoveryAction", "ToolDispatcher", "ActVerifier",
 ]
